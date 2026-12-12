@@ -1,0 +1,596 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#05070f">
+  <meta name="description" content="AETHER RIFT — Deterministic 60 Hz gravity-bending bullet-hell arena with Chrono-Shift time dilation, multi-phase bosses, daily UTC challenges, and bit-exact replays.">
+  <title>AETHER RIFT — Gravity Bullet-Hell Arena</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2305070f'/%3E%3Ccircle cx='32' cy='32' r='22' fill='none' stroke='%2338bdf8' stroke-width='3' stroke-dasharray='9 4'/%3E%3Cpolygon points='32,12 42,32 32,52 22,32' fill='%237dd3fc'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%2305070f'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles/main.css">
+</head>
+<body>
+  <div class="app-shell">
+    <a href="#arena-main" class="skip-link visually-hidden">Skip to arena</a>
+
+    <header class="hud-header">
+      <div class="hud-brand">
+        <svg class="brand-mark" viewBox="0 0 32 32" width="24" height="24" aria-hidden="true">
+          <circle cx="16" cy="16" r="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="6 3"></circle>
+          <polygon points="16,4 22,16 16,28 10,16" fill="currentColor"></polygon>
+          <circle cx="16" cy="16" r="3" fill="#05070f"></circle>
+        </svg>
+        <span class="brand-name">AETHER RIFT</span>
+        <span id="hud-seed-badge" class="seed-badge">DAILY</span>
+      </div>
+
+      <div class="hud-metrics">
+        <div class="hud-stat">
+          <span class="hud-label">Score</span>
+          <span id="hud-score" class="hud-value hud-value-score">0</span>
+        </div>
+
+        <div class="hud-stat">
+          <span class="hud-label">Wave</span>
+          <span id="hud-wave" class="hud-value">W1</span>
+        </div>
+
+        <div class="hud-stat hud-stat-hp">
+          <span class="hud-label">Hull</span>
+          <div class="hp-row">
+            <div id="hud-hp-pips" class="hp-pips" aria-hidden="true"></div>
+            <span id="hud-hp-text" class="hp-text">5/5</span>
+          </div>
+        </div>
+
+        <div class="hud-stat hud-stat-chrono">
+          <div class="chrono-head">
+            <label for="hud-chrono-bar" class="hud-label">Chrono</label>
+            <span id="hud-chrono-val" class="chrono-val">0%</span>
+          </div>
+          <progress id="hud-chrono-bar" class="chrono-progress" max="100" value="0"></progress>
+        </div>
+
+        <div class="hud-stat">
+          <span class="hud-label">Combo</span>
+          <span id="hud-combo" class="hud-value hud-value-combo">×1.0</span>
+        </div>
+      </div>
+
+      <div class="hud-actions">
+        <button id="btn-pause" type="button" class="hud-btn" aria-label="Pause game" disabled>
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <rect x="4" y="3" width="4" height="14" rx="1" fill="currentColor"></rect>
+            <rect x="12" y="3" width="4" height="14" rx="1" fill="currentColor"></rect>
+          </svg>
+          <span class="hud-btn-label">Pause</span>
+        </button>
+
+        <button id="btn-open-replay" type="button" class="hud-btn" aria-label="Replay verifier">
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <path d="M4 10a6 6 0 1 0 1.8-4.3L3 3v5h5L6.1 6.1A4.3 4.3 0 1 1 5.7 10z" fill="currentColor"></path>
+          </svg>
+          <span class="hud-btn-label">Replay</span>
+        </button>
+
+        <button id="btn-open-leaderboard" type="button" class="hud-btn" aria-label="Ranks and leaderboard">
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <rect x="2" y="10" width="4" height="7" rx="1" fill="currentColor"></rect>
+            <rect x="8" y="4" width="4" height="13" rx="1" fill="currentColor"></rect>
+            <rect x="14" y="7" width="4" height="10" rx="1" fill="currentColor"></rect>
+          </svg>
+          <span class="hud-btn-label">Ranks</span>
+        </button>
+
+        <button id="btn-open-help" type="button" class="hud-btn" aria-label="Help and controls">
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="1.8"></circle>
+            <path d="M8 7.5a2.1 2.1 0 0 1 4 .8c0 1.4-2 1.7-2 3.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path>
+            <circle cx="10" cy="14.4" r="1.1" fill="currentColor"></circle>
+          </svg>
+          <span class="hud-btn-label">Help</span>
+        </button>
+
+        <button id="btn-toggle-sound" type="button" class="hud-btn" aria-pressed="false" aria-label="Mute audio">
+          <svg class="icon-sound-on" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <path d="M3 7.5h3.5L11 4v12l-4.5-3.5H3z" fill="currentColor"></path>
+            <path d="M13.8 6.8a4.5 4.5 0 0 1 0 6.4M16 4.6a7.6 7.6 0 0 1 0 10.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"></path>
+          </svg>
+          <svg class="icon-sound-off" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <path d="M3 7.5h3.5L11 4v12l-4.5-3.5H3z" fill="currentColor"></path>
+            <path d="M13.5 7.5l4 5m0-5l-4 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path>
+          </svg>
+          <span class="hud-btn-label">Mute</span>
+        </button>
+
+        <button id="btn-toggle-telemetry" type="button" class="hud-btn" aria-pressed="false" aria-label="F3 telemetry">
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <polyline points="2,13 6,9 9.5,12 13.5,5.5 18,9.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></polyline>
+          </svg>
+          <span class="hud-btn-label">F3</span>
+        </button>
+      </div>
+    </header>
+
+    <main id="arena-main" class="arena-stage" tabindex="-1">
+      <canvas id="game-canvas" class="game-canvas" width="1280" height="720" aria-label="Aether Rift interactive arena canvas"></canvas>
+
+      <!-- Landing / Title Overlay -->
+      <div id="start-overlay" class="start-overlay">
+        <div class="start-card">
+          <div class="start-hero">
+            <p class="start-kicker">60 HZ DETERMINISTIC SPACETIME ARENA</p>
+            <h1 class="start-title">AETHER RIFT</h1>
+            <p class="start-subtitle">
+              Bend gravity wells, graze plasma storms to charge Chrono-Shift time dilation,
+              shatter the Singularity Architect, and prove every run with bit-exact replay hashes.
+            </p>
+          </div>
+
+          <form id="launch-form" class="launch-config">
+            <fieldset class="option-group">
+              <legend class="option-legend">Run Mode</legend>
+              <div class="segmented-grid segmented-3">
+                <label class="segment-option" for="mode-arcade">
+                  <input type="radio" id="mode-arcade" name="run-mode" value="arcade" checked>
+                  <span class="segment-title">Arcade</span>
+                  <span class="segment-desc">Fresh seed each run</span>
+                </label>
+                <label class="segment-option" for="mode-daily">
+                  <input type="radio" id="mode-daily" name="run-mode" value="daily">
+                  <span class="segment-title">Daily UTC</span>
+                  <span id="start-daily-date" class="segment-desc">UTC Challenge</span>
+                </label>
+                <label class="segment-option" for="mode-custom">
+                  <input type="radio" id="mode-custom" name="run-mode" value="custom">
+                  <span class="segment-title">Custom Seed</span>
+                  <span class="segment-desc">Shared deterministic run</span>
+                </label>
+              </div>
+            </fieldset>
+
+            <div id="custom-seed-row" class="custom-seed-row" hidden>
+              <label for="custom-seed-input" class="field-label">Seed Phrase or Integer</label>
+              <span id="custom-seed-hint" class="field-hint">Any text or unsigned integer maps deterministically via FNV-1a.</span>
+              <input
+                id="custom-seed-input"
+                class="text-input"
+                type="text"
+                maxlength="48"
+                spellcheck="false"
+                aria-describedby="custom-seed-hint"
+                placeholder="SINGULARITY-42"
+              >
+            </div>
+
+            <fieldset class="option-group">
+              <legend class="option-legend">Difficulty</legend>
+              <div class="segmented-grid segmented-2">
+                <label class="segment-option" for="diff-standard">
+                  <input type="radio" id="diff-standard" name="run-difficulty" value="standard" checked>
+                  <span class="segment-title">Standard</span>
+                  <span class="segment-desc">5 Hull · 1.0× Score</span>
+                </label>
+                <label class="segment-option" for="diff-hardcore">
+                  <input type="radio" id="diff-hardcore" name="run-difficulty" value="hardcore">
+                  <span class="segment-title">Hardcore</span>
+                  <span class="segment-desc">3 Hull · 1.5× Score · +24% Velocity</span>
+                </label>
+              </div>
+            </fieldset>
+
+            <div class="start-primary-actions">
+              <button id="btn-launch-game" type="submit" class="btn btn-primary btn-launch">
+                Launch Into The Rift
+              </button>
+            </div>
+          </form>
+
+          <div class="start-secondary-actions">
+            <button id="btn-start-replay" type="button" class="btn btn-secondary">Verify / Watch Replay</button>
+            <button id="btn-start-leaderboard" type="button" class="btn btn-secondary">Hall of Fame</button>
+            <button id="btn-start-help" type="button" class="btn btn-ghost">Pilot Manual</button>
+          </div>
+
+          <p class="controls-strip">
+            <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Move</span>
+            <span><kbd>Mouse</kbd> Aim</span>
+            <span><kbd>LMB</kbd>/<kbd>F</kbd> Fire</span>
+            <span><kbd>Space</kbd> Phase-Dash</span>
+            <span><kbd>E</kbd>/<kbd>RMB</kbd> Chrono-Shift</span>
+          </p>
+        </div>
+      </div>
+
+      <!-- Replay Floating Playback Bar -->
+      <div id="replay-bar" class="replay-bar" hidden>
+        <div class="replay-status-group">
+          <span class="replay-pill">GHOST REPLAY</span>
+          <span id="replay-progress-text" class="replay-progress-text">0 / 0</span>
+          <span id="replay-verify-badge" class="verify-badge" data-state="verifying">VERIFYING</span>
+        </div>
+
+        <div class="replay-controls-group">
+          <button type="button" class="speed-btn" data-replay-speed="1" aria-pressed="true">1×</button>
+          <button type="button" class="speed-btn" data-replay-speed="2" aria-pressed="false">2×</button>
+          <button type="button" class="speed-btn" data-replay-speed="4" aria-pressed="false">4×</button>
+          <button id="btn-replay-pause" type="button" class="btn btn-secondary btn-compact">Pause</button>
+          <button id="btn-replay-exit" type="button" class="btn btn-ghost btn-compact">Exit Menu</button>
+        </div>
+      </div>
+
+      <!-- Touch Dual-Stick Controls (pointer: coarse during active play) -->
+      <div id="touch-controls" class="touch-controls" hidden>
+        <div class="touch-left">
+          <div id="touch-move-pad" class="touch-pad" role="group" aria-label="Movement thumbstick">
+            <div class="touch-pad-ring" aria-hidden="true"></div>
+            <div id="touch-move-knob" class="touch-pad-knob" aria-hidden="true"></div>
+          </div>
+        </div>
+
+        <div class="touch-right">
+          <button id="touch-btn-autofire" type="button" class="touch-btn touch-btn-small" aria-pressed="false">
+            AUTO
+          </button>
+          <button id="touch-btn-chrono" type="button" class="touch-btn touch-btn-chrono">
+            CHRONO
+          </button>
+          <button id="touch-btn-dash" type="button" class="touch-btn touch-btn-dash">
+            DASH
+          </button>
+          <button id="touch-btn-fire" type="button" class="touch-btn touch-btn-fire">
+            FIRE
+          </button>
+        </div>
+      </div>
+    </main>
+
+    <footer class="app-footer">
+      <div class="footer-left">
+        <span>Deterministic 60 Hz Engine</span>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <span id="footer-autofire-state" class="footer-chip">Auto-Fire: Off (<kbd>F</kbd>)</span>
+      </div>
+      <div class="footer-right">
+        <span id="footer-hint">Press <kbd>P</kbd> Pause · <kbd>F3</kbd> Perf HUD</span>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <span id="footer-pwa-state" class="footer-chip">Offline Ready</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Single Screen-Reader Live Announcer -->
+  <div id="sr-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Native Top-Layer Modal Dialogs (browser-managed focus & semantics) -->
+
+  <!-- 1. Pause & Settings Dialog -->
+  <dialog id="dialog-pause" class="modal-dialog" aria-labelledby="pause-title" closedby="any">
+    <div class="dialog-header">
+      <h1 id="pause-title">Simulation Paused</h1>
+      <form method="dialog">
+        <button value="resume" class="icon-close-btn" aria-label="Close pause dialog">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+            <path d="M5 5l10 10M15 5L5 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+          </svg>
+        </button>
+      </form>
+    </div>
+
+    <div class="dialog-body">
+      <dl class="meta-strip">
+        <div>
+          <dt>Wave</dt>
+          <dd id="pause-wave">1</dd>
+        </div>
+        <div>
+          <dt>Score</dt>
+          <dd id="pause-score">0</dd>
+        </div>
+        <div>
+          <dt>Seed</dt>
+          <dd id="pause-seed">—</dd>
+        </div>
+        <div>
+          <dt>State Hash</dt>
+          <dd id="pause-hash" class="mono">—</dd>
+        </div>
+      </dl>
+
+      <div class="settings-list">
+        <div class="setting-row setting-range-row">
+          <label for="setting-volume">Master Volume (<span id="setting-volume-val">65%</span>)</label>
+          <input id="setting-volume" type="range" min="0" max="100" step="5" value="65">
+        </div>
+
+        <div class="setting-row">
+          <input id="setting-muted" type="checkbox">
+          <label for="setting-muted">Mute procedural Web Audio synthesizer</label>
+        </div>
+
+        <div class="setting-row">
+          <input id="setting-autofire" type="checkbox">
+          <label for="setting-autofire">Enable Auto-Fire (<kbd>F</kbd>)</label>
+        </div>
+
+        <div class="setting-row">
+          <input id="setting-reduced-motion" type="checkbox">
+          <label for="setting-reduced-motion">Reduced Motion (disable camera shake &amp; intense flashes)</label>
+        </div>
+
+        <div class="setting-row">
+          <input id="setting-telemetry" type="checkbox">
+          <label for="setting-telemetry">Show F3 Performance &amp; Spatial Hash Telemetry</label>
+        </div>
+      </div>
+    </div>
+
+    <form method="dialog" class="dialog-actions">
+      <button value="resume" class="btn btn-primary" autofocus>Resume</button>
+      <button value="restart" class="btn btn-secondary">Restart Run</button>
+      <button value="menu" class="btn btn-ghost">Return to Title</button>
+    </form>
+  </dialog>
+
+  <!-- 2. Tactical Upgrade Draft Dialog -->
+  <dialog id="dialog-upgrade" class="modal-dialog modal-wide" aria-labelledby="upgrade-title" closedby="none">
+    <div class="dialog-header">
+      <h1 id="upgrade-title">Rift Resonance — Select Module</h1>
+      <span id="upgrade-wave-badge" class="pill-badge">WAVE CLEARED</span>
+    </div>
+
+    <div class="dialog-body">
+      <p class="dialog-lead">
+        Choose one deterministic tactical module to install before the next wave begins. Press <kbd>1</kbd>, <kbd>2</kbd>, or <kbd>3</kbd> for instant selection.
+      </p>
+      <div id="upgrade-cards" class="upgrade-grid"></div>
+    </div>
+  </dialog>
+
+  <!-- 3. Game Over Summary & Replay Export Dialog -->
+  <dialog id="dialog-gameover" class="modal-dialog modal-wide" aria-labelledby="gameover-title">
+    <div class="dialog-header">
+      <h1 id="gameover-title">Hull Breached — Run Complete</h1>
+      <span id="go-record-badge" class="pill-badge pill-gold" hidden>SAVED TO HALL OF FAME</span>
+    </div>
+
+    <div class="dialog-body">
+      <dl class="summary-grid">
+        <div class="summary-cell summary-cell-accent">
+          <dt>Final Score</dt>
+          <dd id="go-score">0</dd>
+        </div>
+        <div class="summary-cell">
+          <dt>Wave Reached</dt>
+          <dd id="go-wave">1</dd>
+        </div>
+        <div class="summary-cell">
+          <dt>Eliminations</dt>
+          <dd id="go-kills">0</dd>
+        </div>
+        <div class="summary-cell">
+          <dt>Max Combo</dt>
+          <dd id="go-combo">×1.0</dd>
+        </div>
+        <div class="summary-cell">
+          <dt>Grazes</dt>
+          <dd id="go-grazes">0</dd>
+        </div>
+        <div class="summary-cell">
+          <dt>Mode / Difficulty</dt>
+          <dd id="go-mode-diff">Arcade · Standard</dd>
+        </div>
+        <div class="summary-cell">
+          <dt>Seed</dt>
+          <dd id="go-seed" class="mono">1337</dd>
+        </div>
+        <div class="summary-cell">
+          <dt>Deterministic Hash</dt>
+          <dd id="go-hash" class="mono">00000000</dd>
+        </div>
+      </dl>
+
+      <div class="replay-export-box">
+        <label for="go-replay-code" class="field-label">Cryptographic Replay Code</label>
+        <div class="copy-row">
+          <input id="go-replay-code" class="text-input mono" type="text" readonly>
+          <button id="btn-copy-replay" type="button" class="btn btn-secondary">Copy Code</button>
+        </div>
+        <p id="go-copy-status" class="copy-status"></p>
+      </div>
+    </div>
+
+    <form method="dialog" class="dialog-actions">
+      <button value="play-again" class="btn btn-primary" autofocus>Play Again</button>
+      <button value="watch-replay" class="btn btn-secondary">Watch Replay</button>
+      <button value="menu" class="btn btn-ghost">Main Menu</button>
+    </form>
+  </dialog>
+
+  <!-- 4. Replay Paste & Deterministic Verifier Dialog -->
+  <dialog id="dialog-replay" class="modal-dialog modal-wide" aria-labelledby="replay-title" closedby="any">
+    <div class="dialog-header">
+      <h1 id="replay-title">Deterministic Replay Verifier</h1>
+      <form method="dialog">
+        <button value="close" class="icon-close-btn" aria-label="Close replay verifier">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+            <path d="M5 5l10 10M15 5L5 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+          </svg>
+        </button>
+      </form>
+    </div>
+
+    <div class="dialog-body">
+      <div class="form-field">
+        <label for="replay-code-input" class="field-label">Replay Code</label>
+        <p id="replay-input-hint" class="field-hint">
+          Paste any <code>AR1.</code> code to simulate all ticks headlessly, verify its deterministic hash, or launch live ghost playback at 1×, 2×, or 4× speed.
+        </p>
+        <textarea
+          id="replay-code-input"
+          class="textarea-input mono"
+          rows="4"
+          spellcheck="false"
+          aria-describedby="replay-input-hint"
+          placeholder="AR1.…"
+        ></textarea>
+      </div>
+
+      <div class="replay-modal-controls">
+        <button id="btn-verify-replay" type="button" class="btn btn-secondary">Verify Determinism</button>
+        <button id="btn-watch-replay" type="button" class="btn btn-primary">Watch Live Replay</button>
+        <button id="btn-load-last-replay" type="button" class="btn btn-ghost">Load Last Run</button>
+      </div>
+
+      <div id="replay-verify-result" class="verify-card" hidden>
+        <div class="verify-card-head">
+          <span id="rv-status-badge" class="verify-badge" data-state="verifying">PENDING</span>
+          <span id="rv-elapsed" class="mono muted-text"></span>
+        </div>
+        <p id="rv-message" class="verify-message"></p>
+        <dl id="rv-metrics" class="meta-strip" hidden>
+          <div>
+            <dt>Final Hash</dt>
+            <dd id="rv-hash" class="mono">—</dd>
+          </div>
+          <div>
+            <dt>Score</dt>
+            <dd id="rv-score">0</dd>
+          </div>
+          <div>
+            <dt>Wave</dt>
+            <dd id="rv-wave">0</dd>
+          </div>
+          <div>
+            <dt>Ticks</dt>
+            <dd id="rv-ticks">0</dd>
+          </div>
+          <div>
+            <dt>Kills</dt>
+            <dd id="rv-kills">0</dd>
+          </div>
+        </dl>
+      </div>
+    </div>
+
+    <form method="dialog" class="dialog-actions">
+      <button value="close" class="btn btn-ghost" autofocus>Close</button>
+    </form>
+  </dialog>
+
+  <!-- 5. Hall of Fame Leaderboard Dialog -->
+  <dialog id="dialog-leaderboard" class="modal-dialog modal-wide" aria-labelledby="leaderboard-title" closedby="any">
+    <div class="dialog-header">
+      <h1 id="leaderboard-title">Hall of Fame — Local Runs</h1>
+      <form method="dialog">
+        <button value="close" class="icon-close-btn" aria-label="Close leaderboard">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+            <path d="M5 5l10 10M15 5L5 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+          </svg>
+        </button>
+      </form>
+    </div>
+
+    <div class="dialog-body">
+      <p id="leaderboard-empty" class="empty-state" hidden>
+        No completed runs recorded yet. Launch into the Rift to claim the first Hall of Fame slot!
+      </p>
+
+      <div id="leaderboard-table-wrap" class="table-wrap" tabindex="0" role="region" aria-label="Hall of Fame runs table">
+        <table class="data-table">
+          <caption class="visually-hidden">Top deterministic local runs sorted by score</caption>
+          <thead>
+            <tr>
+              <th scope="col">Rank</th>
+              <th scope="col">Score</th>
+              <th scope="col">Wave</th>
+              <th scope="col">Mode</th>
+              <th scope="col">Diff</th>
+              <th scope="col">Hash</th>
+              <th scope="col">Replay</th>
+            </tr>
+          </thead>
+          <tbody id="leaderboard-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <form method="dialog" class="dialog-actions">
+      <button value="close" class="btn btn-primary" autofocus>Close</button>
+    </form>
+  </dialog>
+
+  <!-- 6. Pilot Manual & Controls Help Dialog -->
+  <dialog id="dialog-help" class="modal-dialog modal-wide" aria-labelledby="help-title" closedby="any">
+    <div class="dialog-header">
+      <h1 id="help-title">Pilot Manual &amp; Combat Systems</h1>
+      <form method="dialog">
+        <button value="close" class="icon-close-btn" aria-label="Close pilot manual">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+            <path d="M5 5l10 10M15 5L5 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+          </svg>
+        </button>
+      </form>
+    </div>
+
+    <div class="dialog-body help-grid">
+      <section class="help-block">
+        <h2>Controls</h2>
+        <dl class="key-list">
+          <div>
+            <dt>Thrust / Move</dt>
+            <dd><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> or <kbd>Arrow Keys</kbd></dd>
+          </div>
+          <div>
+            <dt>Aim Turret</dt>
+            <dd>Mouse Pointer (or Dual-Stick on Touch)</dd>
+          </div>
+          <div>
+            <dt>Fire Plasma</dt>
+            <dd><kbd>Left-Click</kbd>, <kbd>J</kbd>, or toggle Auto-Fire (<kbd>F</kbd>)</dd>
+          </div>
+          <div>
+            <dt>Phase-Dash</dt>
+            <dd><kbd>Space</kbd> or <kbd>Shift</kbd> (grants brief i-frames)</dd>
+          </div>
+          <div>
+            <dt>Chrono-Shift</dt>
+            <dd><kbd>E</kbd> or <kbd>Right-Click</kbd> (slows bullets &amp; enemies to 35%)</dd>
+          </div>
+          <div>
+            <dt>Pause &amp; Settings</dt>
+            <dd><kbd>P</kbd> or <kbd>Esc</kbd></dd>
+          </div>
+          <div>
+            <dt>Perf Telemetry</dt>
+            <dd><kbd>F3</kbd> (FPS, tick latency, spatial hash stats)</dd>
+          </div>
+          <div>
+            <dt>Upgrade Draft</dt>
+            <dd><kbd>1</kbd>, <kbd>2</kbd>, or <kbd>3</kbd> when a wave clears</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="help-block">
+        <h2>Tactical Mechanics</h2>
+        <ul class="mechanics-list">
+          <li><strong>Gravity Wells:</strong> Attractors pull trajectories inward; Repulsors deflect projectiles outward. Curve both enemy salvos and your own shots around spacetime anomalies.</li>
+          <li><strong>Graze to Charge:</strong> Skimming closely past hostile bullets builds your Combo multiplier and charges the Chrono gauge without taking hull damage.</li>
+          <li><strong>Chrono-Shift Dilation:</strong> Hold <kbd>E</kbd> or <kbd>Right-Click</kbd> to bend time down to 35% speed while threading dense bullet curtains.</li>
+          <li><strong>The Singularity Architect:</strong> Every 3rd wave summons a multi-phase boss guarded by destructible orbital pylons.</li>
+          <li><strong>Cryptographic Replays:</strong> Every run is simulated with fixed 60 Hz deterministic math and exported as an <code>AR1.</code> code verifiable to the exact state hash.</li>
+        </ul>
+      </section>
+    </div>
+
+    <form method="dialog" class="dialog-actions">
+      <button value="close" class="btn btn-primary" autofocus>Ready to Pilot</button>
+    </form>
+  </dialog>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>

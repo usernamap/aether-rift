@@ -1,0 +1,20 @@
+{
+  "name": "AETHER RIFT — Gravity Bullet-Hell Arena",
+  "short_name": "AETHER RIFT",
+  "description": "Deterministic 60 Hz gravity-bending bullet-hell arena with Chrono-Shift time dilation, multi-phase bosses, daily UTC challenges, and cryptographic replay verification.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#05070f",
+  "theme_color": "#05070f",
+  "categories": ["games", "entertainment"],
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cdefs%3E%3CradialGradient id='g' cx='50%25' cy='50%25' r='50%25'%3E%3Cstop offset='0%25' stop-color='%2338bdf8'/%3E%3Cstop offset='55%25' stop-color='%237c3aed'/%3E%3Cstop offset='100%25' stop-color='%2305070f'/%3E%3C/radialGradient%3E%3C/defs%3E%3Crect width='512' height='512' rx='96' fill='%2305070f'/%3E%3Ccircle cx='256' cy='256' r='196' fill='url(%23g)' opacity='0.35'/%3E%3Ccircle cx='256' cy='256' r='148' fill='none' stroke='%2338bdf8' stroke-width='16' stroke-dasharray='46 18'/%3E%3Ccircle cx='256' cy='256' r='92' fill='none' stroke='%23a78bfa' stroke-width='12'/%3E%3Cpolygon points='256,112 316,256 256,400 196,256' fill='%237dd3fc'/%3E%3Ccircle cx='256' cy='256' r='26' fill='%2305070f'/%3E%3C/svg%3E",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
