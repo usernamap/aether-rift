@@ -286,11 +286,6 @@ export function buildFfmpegArgs({
   }
   args.push('-y', '-fflags', '+genpts');
 
-  // Hardware VideoToolbox decoding for zero-copy scale_vt when splitting 4K H.264 -> 4K copy + 1080p60 Twitch
-  if (isDualHighResSplit && isH264Input && isDarwin) {
-    args.push('-hwaccel', 'videotoolbox', '-hwaccel_output_format', 'videotoolbox_vld');
-  }
-
   const effectiveInputFmt =
     isH264Input && (inputFormat === 'webm' || inputFormat === 'matroska') ? 'matroska' : inputFormat;
   if (effectiveInputFmt && effectiveInputFmt !== 'auto') {
@@ -409,42 +404,48 @@ export function buildFfmpegArgs({
       if (fallbackSilentAudio) args.push('-shortest');
       appendFifoFlvOutput(ytUrl);
 
-      // Output 1: Twitch Live 1080p60 @ 6000k CBR — GPU scale_vt + hardware h264_videotoolbox
-      args.push('-map', '0:v:0', '-map', audioMap);
-      if (isDarwin) {
-        args.push('-vf', `scale_vt=${twWidth}:${twHeight}`);
-        appendVtH264Flags({
-          targetBitrate: twitchBitrate,
-          targetBufsize: twBufsize,
-          level: '4.2',
-          skipScale: true,
-        });
-      } else {
-        args.push(
-          '-vf',
-          `scale=${twWidth}:${twHeight}:flags=bilinear,format=yuv420p`,
-          '-c:v',
-          'libx264',
-          '-preset',
-          String(preset),
-          '-tune',
-          'zerolatency',
-          '-r',
-          String(numericFps),
-          '-g',
-          String(gop),
-          '-keyint_min',
-          String(gop),
-          '-sc_threshold',
-          '0',
-          '-b:v',
-          String(twitchBitrate),
-          '-maxrate',
-          String(twitchBitrate),
-          '-bufsize',
-          twBufsize,
-        );
-      }
+      // Output 1: Twitch Live 1080p60 @ 6000k CBR — CPU libx264 superfast leaves 100% of Apple Silicon
+      // VideoToolbox Media Engine dedicated exclusively to Chrome's native 4K60 H.264 encoder (0 contention!)
+      args.push(
+        '-map',
+        '0:v:0',
+        '-map',
+        audioMap,
+        '-vf',
+        `scale=${twWidth}:${twHeight}:flags=bilinear,format=yuv420p`,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'superfast',
+        '-tune',
+        'zerolatency',
+        '-profile:v',
+        'high',
+        '-level',
+        '4.2',
+        '-r',
+        String(numericFps),
+        '-g',
+        String(gop),
+        '-keyint_min',
+        String(gop),
+        '-sc_threshold',
+        '0',
+        '-b:v',
+        String(twitchBitrate),
+        '-maxrate',
+        String(twitchBitrate),
+        '-bufsize',
+        twBufsize,
+        '-color_primaries',
+        'bt709',
+        '-color_trc',
+        'bt709',
+        '-colorspace',
+        'bt709',
+        '-color_range',
+        'tv',
+      );
       args.push('-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2');
       if (fallbackSilentAudio) args.push('-shortest');
       appendFifoFlvOutput(twUrl);
@@ -726,7 +727,9 @@ export function spawnFfmpegPipeline(opts = {}) {
   let exitCode = null;
   let exitSignal = null;
   const recentLogs = [];
-  const maxStdinBufferedBytes = Math.max(4 * 1024 * 1024, Number(opts.maxStdinBufferedBytes) || 24 * 1024 * 1024);
+  // Large 96 MiB watermark prevents mid-stream Matroska corruption during initial RTMP handshakes;
+  // if truly deadlocked past 96 MiB, trigger clean FFmpeg restart instead of slicing EBML mid-stream!
+  const maxStdinBufferedBytes = Math.max(16 * 1024 * 1024, Number(opts.maxStdinBufferedBytes) || 96 * 1024 * 1024);
 
   const progress = {
     frame: 0,
@@ -834,9 +837,17 @@ export function spawnFfmpegPipeline(opts = {}) {
     }
     const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
     if (buf.length === 0) return true;
-    // Hard backpressure cap prevents unbounded V8/Node heap growth during network stalls
+    // Never slice random chunks out of a stateful Matroska/WebM pipe; if truly stalled >96 MiB,
+    // restart FFmpeg cleanly so the server requests a fresh EBML header!
     if (proc.stdin.writableLength > maxStdinBufferedBytes) {
       droppedBackpressureChunks += 1;
+      pushLog(`ffmpeg stdin overflow (> ${(maxStdinBufferedBytes / 1048576).toFixed(0)} MiB); cycling pipeline cleanly.`);
+      closed = true;
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // Ignore
+      }
       return false;
     }
     try {

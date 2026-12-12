@@ -1847,11 +1847,10 @@ describe('V2 Broadcast Studio Unit Tests (YouTube Chat, Twitch IRC, Vote Aggrega
     });
 
     assert.ok(args.includes('-progress') && args.includes('pipe:1'), 'must emit -progress pipe:1 for real-time /health telemetry');
-    assert.ok(args.includes('-hwaccel') && args.includes('videotoolbox'), 'must enable hardware VideoToolbox decode');
     assert.ok(args.includes('copy'), 'YouTube 4K60 branch must stream-copy H.264 with zero generational loss');
-    assert.ok(args.includes('scale_vt=1920:1080'), 'Twitch branch must GPU-downscale to 1080p via scale_vt');
-    assert.ok(args.includes('h264_videotoolbox'), 'Twitch branch must encode via hardware h264_videotoolbox');
-    assert.ok(args.includes('-constant_bit_rate') && args.includes('6000k'), 'Twitch branch must enforce 6000k CBR cap');
+    assert.ok(args.includes('scale=1920:1080:flags=bilinear,format=yuv420p'), 'Twitch branch must downscale cleanly to 1080p');
+    assert.ok(args.includes('libx264') && args.includes('superfast'), 'Twitch branch uses CPU superfast to avoid VideoToolbox contention with Chrome 4K60');
+    assert.ok(args.includes('-b:v') && args.includes('6000k') && args.includes('-maxrate'), 'Twitch branch must enforce 6000k CBR cap');
     assert.ok(args.includes('fifo') && args.includes('flvflags=no_duration_filesize'), 'both outputs must isolate via FIFO muxer with auto-recovery');
     assert.ok(!args.includes('tee'), '4K dual mode must NOT use single-bitrate -f tee (would break Twitch 6000k cap)');
 

@@ -2121,7 +2121,7 @@ function initApp() {
     if (Number.isFinite(captureVideoBpsParam) && captureVideoBpsParam >= 1_000_000) {
       return Math.min(80_000_000, Math.round(captureVideoBpsParam));
     }
-    if (captureResolution.h >= 2160) return 24_000_000;
+    if (captureResolution.h >= 2160) return 20_000_000;
     if (captureResolution.h >= 1440) return 18_000_000;
     if (captureResolution.h >= 1080) return 10_000_000;
     return 5_500_000;
