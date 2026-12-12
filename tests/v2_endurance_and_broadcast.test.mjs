@@ -1921,4 +1921,12 @@ describe('V2 Broadcast Studio Unit Tests (YouTube Chat, Twitch IRC, Vote Aggrega
     resizeRenderer(r, 2880, 1620, 1);
     assert.equal(r.sprites.scale, 3, '4K UHD arena viewport (2880x1620) must select 3x native 4K offscreen cache');
   });
+
+  it('counter-audit P0-9: detects Matroska/WebM EBML session headers cleanly to prevent Non-monotonic DTS corruption on Chrome restarts', async () => {
+    const { isEbmlHeader } = await import(ffmpegPipelineUrl.href);
+    assert.equal(isEbmlHeader(Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42])), true);
+    assert.equal(isEbmlHeader(Buffer.from([0x1f, 0x43, 0xb6, 0x75])), false, 'Matroska Cluster header must not trigger full session recycle');
+    assert.equal(isEbmlHeader(Buffer.from([0x1a, 0x45])), false, 'truncated buffer must return false');
+    assert.equal(isEbmlHeader(null), false);
+  });
 });

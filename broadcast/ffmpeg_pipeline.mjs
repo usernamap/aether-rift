@@ -24,6 +24,21 @@ export const YOUTUBE_RTMPS_BASE = 'rtmps://a.rtmps.youtube.com/live2/';
 export const TWITCH_RTMP_BASE = 'rtmp://live.twitch.tv/app/';
 
 /**
+ * Returns true if the buffer starts with a Matroska/WebM EBML header (`0x1A 0x45 0xDF 0xA3`),
+ * indicating the start of a brand-new MediaRecorder container session (DTS = 0).
+ */
+export function isEbmlHeader(buf) {
+  return (
+    Buffer.isBuffer(buf) &&
+    buf.length >= 4 &&
+    buf[0] === 0x1a &&
+    buf[1] === 0x45 &&
+    buf[2] === 0xdf &&
+    buf[3] === 0xa3
+  );
+}
+
+/**
  * Redacts any non-empty secret string for safe logging (INV-SEC).
  */
 export function maskSecret(value) {
@@ -723,6 +738,9 @@ export function spawnFfmpegPipeline(opts = {}) {
   let bytesWritten = 0;
   let chunksWritten = 0;
   let droppedBackpressureChunks = 0;
+  let nonMonotonicDtsCount = 0;
+  let lastOutTimeMs = 0;
+  let lastOutTimeAdvancedAt = Date.now();
   let closed = false;
   let exitCode = null;
   let exitSignal = null;
@@ -745,6 +763,9 @@ export function spawnFfmpegPipeline(opts = {}) {
   const pushLog = (line) => {
     const clean = redactText(line.trim(), secrets);
     if (!clean) return;
+    if (/Non-monotonic DTS|Queue input is backward in time|Invalid track number/i.test(clean)) {
+      nonMonotonicDtsCount += 1;
+    }
     recentLogs.push(clean);
     if (recentLogs.length > 40) recentLogs.shift();
     if (typeof opts.onLog === 'function') {
@@ -783,7 +804,14 @@ export function spawnFfmpegPipeline(opts = {}) {
           if (Number.isFinite(n)) progress.dropFrames = n;
         } else if (k === 'out_time_us') {
           const n = Number(v);
-          if (Number.isFinite(n)) progress.outTimeMs = Math.round(n / 1000);
+          if (Number.isFinite(n)) {
+            const ms = Math.round(n / 1000);
+            if (ms > lastOutTimeMs + 50) {
+              lastOutTimeMs = ms;
+              lastOutTimeAdvancedAt = Date.now();
+            }
+            progress.outTimeMs = ms;
+          }
         } else if (k === 'progress') {
           progress.updatedAt = Date.now();
         }
@@ -914,6 +942,11 @@ export function spawnFfmpegPipeline(opts = {}) {
       bytesWritten,
       chunksWritten,
       droppedBackpressureChunks,
+      nonMonotonicDtsCount,
+      outTimeStallMs:
+        !closed && chunksWritten > 0
+          ? Math.max(0, Date.now() - lastOutTimeAdvancedAt)
+          : 0,
       stdinBufferedBytes: proc.stdin ? proc.stdin.writableLength : 0,
       progress: { ...progress },
       recentLogs: [...recentLogs],

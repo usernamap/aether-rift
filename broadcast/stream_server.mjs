@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_STREAM_ENV_PATH,
   VALID_TARGETS,
+  isEbmlHeader,
   loadStreamEnv,
   redactText,
   spawnFfmpegPipeline,
@@ -595,8 +596,13 @@ export async function startBroadcastStudio(options = {}) {
 
   const controlClients = new Set();
   const mediaClients = new Set();
+  const replacedPipelines = new WeakSet();
   let ffmpegPipeline = null;
   let ffmpegRestarts = 0;
+  let recyclingPromise = null;
+  let pendingMediaChunks = [];
+  let pendingMediaBytes = 0;
+  const MAX_PENDING_MEDIA_BYTES = 48 * 1024 * 1024;
   let chromeProc = null;
   let chromeAlive = false;
   let chromeRestarts = 0;
@@ -647,7 +653,8 @@ export async function startBroadcastStudio(options = {}) {
     if (options.noChrome || shuttingDown) return null;
     if (ffmpegPipeline && !ffmpegPipeline.getStats().closed) return ffmpegPipeline;
     const detectedCodec = negotiatedMedia.codec || 'auto';
-    ffmpegPipeline = spawnFfmpegPipeline({
+    let spawnedPipe = null;
+    spawnedPipe = spawnFfmpegPipeline({
       target,
       outFile: options.out,
       youtubeKey: env.YOUTUBE_STREAM_KEY || '',
@@ -666,15 +673,77 @@ export async function startBroadcastStudio(options = {}) {
       ffmpegPath: env.FFMPEG_PATH || undefined,
       onLog: (line) => log(`[ffmpeg] ${line}`),
       onExit: ({ code, signal }) => {
-        if (shuttingDown) return;
+        if (shuttingDown || (spawnedPipe && replacedPipelines.has(spawnedPipe))) return;
         log(`[watchdog] FFmpeg exited unexpectedly (code=${code}, signal=${signal}); requesting fresh capture header & restart...`);
-        ffmpegPipeline = null;
+        if (ffmpegPipeline === spawnedPipe) {
+          ffmpegPipeline = null;
+        }
         ffmpegRestarts += 1;
         broadcastControl({ type: 'restart_capture', reason: 'ffmpeg_restarted' });
       },
     });
+    ffmpegPipeline = spawnedPipe;
     log(`[ffmpeg] Pipeline started (${target}, inputCodec=${detectedCodec}, res=${resolution}): ${ffmpegPipeline.binary} ${ffmpegPipeline.args.join(' ')}`);
     return ffmpegPipeline;
+  }
+
+  function recycleFfmpegPipeline(reason = 'media_session_reset') {
+    if (!ffmpegPipeline) return null;
+    const stale = ffmpegPipeline;
+    ffmpegPipeline = null;
+    replacedPipelines.add(stale);
+    log(`[ffmpeg] Recycling pipeline cleanly (${reason}) so next WebM session starts at DTS=0...`);
+    const p = stale
+      .stop(2000)
+      .catch(() => null)
+      .finally(() => {
+        if (recyclingPromise === p) {
+          recyclingPromise = null;
+          if (!shuttingDown && pendingMediaChunks.length > 0) {
+            const queued = pendingMediaChunks;
+            pendingMediaChunks = [];
+            pendingMediaBytes = 0;
+            const fresh = ensureFfmpegStarted();
+            if (fresh) {
+              for (const chunk of queued) {
+                fresh.writeChunk(chunk);
+              }
+            }
+          }
+        }
+      });
+    recyclingPromise = p;
+    return p;
+  }
+
+  function enqueueMediaChunk(buf) {
+    if (shuttingDown || !buf || buf.length === 0) return;
+    // Never pipe a brand-new WebM/EBML stream (DTS=0) into an already-used FFmpeg stdin
+    if (
+      ffmpegPipeline &&
+      !ffmpegPipeline.getStats().closed &&
+      ffmpegPipeline.getStats().chunksWritten > 0 &&
+      isEbmlHeader(buf)
+    ) {
+      pendingMediaChunks = [buf];
+      pendingMediaBytes = buf.length;
+      recycleFfmpegPipeline('new_ebml_header_detected');
+      return;
+    }
+    if (recyclingPromise) {
+      if (isEbmlHeader(buf)) {
+        pendingMediaChunks = [buf];
+        pendingMediaBytes = buf.length;
+        return;
+      }
+      if (pendingMediaBytes + buf.length <= MAX_PENDING_MEDIA_BYTES) {
+        pendingMediaChunks.push(buf);
+        pendingMediaBytes += buf.length;
+      }
+      return;
+    }
+    const pipe = ensureFfmpegStarted();
+    pipe?.writeChunk(buf);
   }
 
   async function processSnapshot(snapshot, { forceVoteReeval = false } = {}) {
@@ -823,6 +892,14 @@ export async function startBroadcastStudio(options = {}) {
       if (ffStats?.progress?.speed !== null && ffStats?.progress?.speed < 0.9) {
         alerts.push(`ffmpeg_slow_${ffStats.progress.speed}x`);
       }
+      const nonMonotonicDts = ffStats?.nonMonotonicDtsCount || 0;
+      const outTimeStallMs = ffStats?.outTimeStallMs || 0;
+      if (nonMonotonicDts > 5) {
+        alerts.push(`ffmpeg_non_monotonic_dts_${nonMonotonicDts}`);
+      }
+      if (!options.noChrome && uptimeSec > 15 && outTimeStallMs > 15000) {
+        alerts.push(`ffmpeg_output_stalled_${Math.round(outTimeStallMs / 1000)}s`);
+      }
       if (youtubeChat?.getStatus?.().apiDisabled) {
         alerts.push('youtube_data_api_v3_disabled');
       }
@@ -837,6 +914,8 @@ export async function startBroadcastStudio(options = {}) {
             (chromeAlive &&
               mediaClients.size > 0 &&
               Boolean(ffStats && !ffStats.closed) &&
+              nonMonotonicDts <= 5 &&
+              (uptimeSec <= 15 || outTimeStallMs <= 15000) &&
               (lastChunkAgeMs === null || lastChunkAgeMs < 15000)));
 
       const health = {
@@ -1034,8 +1113,7 @@ export async function startBroadcastStudio(options = {}) {
             mediaBytesReceived += payload.length;
             mediaChunksReceived += 1;
             lastMediaChunkAt = Date.now();
-            const pipe = ensureFfmpegStarted();
-            pipe?.writeChunk(payload);
+            enqueueMediaChunk(payload);
           } else if (opcode === 0x1) {
             // Optional base64 JSON media chunk fallback
             try {
@@ -1045,8 +1123,7 @@ export async function startBroadcastStudio(options = {}) {
                 mediaBytesReceived += bin.length;
                 mediaChunksReceived += 1;
                 lastMediaChunkAt = Date.now();
-                const pipe = ensureFfmpegStarted();
-                pipe?.writeChunk(bin);
+                enqueueMediaChunk(bin);
               }
             } catch {
               // Ignore non-JSON control text on /media
@@ -1056,6 +1133,11 @@ export async function startBroadcastStudio(options = {}) {
         onClose: () => {
           mediaClients.delete(client);
           log(`[ws:/media] MediaRecorder client disconnected (${mediaChunksReceived} chunks, ${(mediaBytesReceived / 1024).toFixed(1)} KiB).`);
+          if (!shuttingDown && mediaClients.size === 0 && ffmpegPipeline && !ffmpegPipeline.getStats().closed) {
+            pendingMediaChunks = [];
+            pendingMediaBytes = 0;
+            recycleFfmpegPipeline('media_ws_disconnected');
+          }
         },
       });
       mediaClients.add(client);
@@ -1312,16 +1394,35 @@ export async function startBroadcastStudio(options = {}) {
     log(`  ${studioUrl}`);
   } else {
     spawnChromeStudio();
-    // Stalled-media watchdog: if Chrome freezes and sends 0 chunks for 25s after starting, cycle cleanly
+    // Stalled-media & DTS-corruption watchdog: auto-heals frozen Chrome capture or stalled FFmpeg muxers
     watchdogTimer = setInterval(() => {
       if (shuttingDown || !chromeAlive) return;
       if (lastMediaChunkAt > 0 && Date.now() - lastMediaChunkAt > 25000) {
-        log('[watchdog] Media stream stalled > 25s; cycling capture & Chrome...');
+        log('[watchdog] Media stream stalled > 25s; cycling FFmpeg & Chrome cleanly...');
         lastMediaChunkAt = Date.now();
+        pendingMediaChunks = [];
+        pendingMediaBytes = 0;
+        recycleFfmpegPipeline('media_stall_watchdog');
         try {
           chromeProc?.kill('SIGTERM');
         } catch {
           // Ignore
+        }
+        return;
+      }
+      if (ffmpegPipeline && !ffmpegPipeline.getStats().closed) {
+        const st = ffmpegPipeline.getStats();
+        if (st.nonMonotonicDtsCount > 10 || (st.chunksWritten > 20 && st.outTimeStallMs > 20000)) {
+          log(
+            `[watchdog] FFmpeg DTS corruption or output stall detected ` +
+            `(nonMonotonic=${st.nonMonotonicDtsCount}, outStall=${Math.round(st.outTimeStallMs / 1000)}s); ` +
+            `recycling FFmpeg & requesting fresh capture header...`,
+          );
+          ffmpegRestarts += 1;
+          pendingMediaChunks = [];
+          pendingMediaBytes = 0;
+          recycleFfmpegPipeline('watchdog_dts_or_stall');
+          broadcastControl({ type: 'restart_capture', reason: 'ffmpeg_dts_recovery' });
         }
       }
     }, 5000);
