@@ -85,9 +85,11 @@ const ROMAN_LOOPS = Object.freeze(['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VI
 
 const AI_DRAFT_PREVIEW_MS = 650;
 const AI_DRAFT_COMMIT_MS = 1800;
+const AI_BROADCAST_DRAFT_WAIT_MS = 6500;
 const BROADCAST_RESTART_SECONDS = 6;
 const MAX_FEED_ITEMS = 6;
 const MAX_CHAT_ITEMS = 5;
+const MAX_BROADCAST_REPLAY_TICKS = 36000; // 10 min cap in 24/7 broadcast to avoid unbounded heap/WS 1009
 
 /**
  * Safe localStorage wrapper with in-memory fallback for restricted sandboxes.
@@ -128,8 +130,12 @@ function formatScore(value) {
 }
 
 function formatCombo(value) {
-  const num = Number(value) || 1;
-  return `×${num.toFixed(1)}`;
+  const count = Math.max(0, Math.floor(Number(value) || 0));
+  const mult = 1 + Math.min(4.0, count * 0.1);
+  if (count >= 10) {
+    return `×${mult.toFixed(1)} (${count})`;
+  }
+  return `×${mult.toFixed(1)}`;
 }
 
 function formatModeLabel(mode) {
@@ -178,10 +184,15 @@ function deriveMediaWsUrl(baseUrl) {
 
 function parseResolutionParam(raw) {
   if (typeof raw !== 'string') return { w: 1280, h: 720 };
-  const m = /^(\d{3,4})x(\d{3,4})$/i.exec(raw.trim());
+  const clean = raw.trim().toLowerCase();
+  if (clean === '4k' || clean === 'uhd' || clean === '2160p') return { w: 3840, h: 2160 };
+  if (clean === '1440p' || clean === '2k' || clean === 'qhd') return { w: 2560, h: 1440 };
+  if (clean === '1080p' || clean === 'fhd') return { w: 1920, h: 1080 };
+  if (clean === '720p' || clean === 'hd') return { w: 1280, h: 720 };
+  const m = /^(\d{3,4})x(\d{3,4})$/i.exec(clean);
   if (!m) return { w: 1280, h: 720 };
-  const w = Math.max(640, Math.min(1920, Number(m[1]) || 1280));
-  const h = Math.max(360, Math.min(1080, Number(m[2]) || 720));
+  const w = Math.max(640, Math.min(3840, Number(m[1]) || 1280));
+  const h = Math.max(360, Math.min(2160, Number(m[2]) || 720));
   return { w, h };
 }
 
@@ -287,6 +298,8 @@ function initApp() {
   const mediaUrlParam = normalizeBridgeWsUrl(urlParams.get('media') || '');
   const captureFps = Math.max(15, Math.min(60, Number(urlParams.get('fps')) || 60));
   const captureResolution = parseResolutionParam(urlParams.get('resolution') || '');
+  const captureVideoBpsParam = Number(urlParams.get('vbps')) || 0;
+  const draftWaitMsParam = Number(urlParams.get('draftWaitMs')) || 0;
   const urlPostureParam = (urlParams.get('posture') || '').trim().toUpperCase();
   const urlModeParam = (urlParams.get('mode') || '').trim().toLowerCase();
   const urlDiffParam = (urlParams.get('difficulty') || '').trim().toLowerCase();
@@ -464,7 +477,7 @@ function initApp() {
   const leaderboardTbody = document.getElementById('leaderboard-tbody');
 
   // --- Core Subsystems ---
-  const renderer = createRenderer(canvas);
+  const renderer = createRenderer(canvas, { desynchronized: !isCaptureMode });
   const audio = createAudioEngine({ muteLocalMonitor: isLocalAudioMuted });
   let settings = loadSettings(storage);
   let unlockedLoreSet = new Set(loadLoreCodex(storage));
@@ -491,6 +504,7 @@ function initApp() {
 
   let aiDraftPreviewTimer = null;
   let aiDraftCommitTimer = null;
+  let aiDraftCommitDeadlineMs = 0;
   let aiPendingExternalDecision = null;
   let aiPlannedDraftDecision = null;
 
@@ -521,12 +535,16 @@ function initApp() {
   // Zero-Driver Headless Video+Audio Capture State
   let captureCanvas = null;
   let captureCtx = null;
+  let captureVideoTrack = null;
   let captureMediaRecorder = null;
   let captureMediaWs = null;
   let captureCombinedStream = null;
+  let captureReconnectTimer = null;
+  let captureWantActive = false;
   let captureActive = false;
   let captureMimeType = '';
   let captureTargetUrl = '';
+  let captureDroppedBackpressure = 0;
 
   // --- Application State ---
   /** @type {'title'|'playing'|'paused'|'upgrade_draft'|'anomaly_event'|'game_over'|'replay'} */
@@ -989,6 +1007,9 @@ function initApp() {
     if (lockMs > 0) {
       externalPostureLockUntil = Date.now() + lockMs;
     }
+    if (lastAITelemetry) {
+      lastAITelemetry.posture = aiPilot.posture;
+    }
     syncAiButtonUI();
     pushTacticalFeed(`POSTURE -> ${aiPilot.posture}: ${aiPilot.postureReason}`, 'info');
     return aiPilot.posture;
@@ -1035,6 +1056,14 @@ function initApp() {
 
   // --- Canvas Sizing ---
   function handleResize() {
+    if (isCaptureMode) {
+      // Render #game-canvas at exact 16:9 physical pixels of the captured arena panel
+      // (e.g. 2880x1620 at 4K UHD) — 0.00% aspect squash & true native 4K sprite/backdrop caches!
+      const arenaPhysW = Math.max(960, Math.round(960 * (captureResolution.w / 1280)));
+      const arenaPhysH = Math.max(540, Math.round(540 * (captureResolution.h / 720)));
+      resizeRenderer(renderer, arenaPhysW, arenaPhysH, 1);
+      return;
+    }
     if (!arenaStage) return;
     const rect = arenaStage.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
@@ -1372,6 +1401,8 @@ function initApp() {
             tier: u.tier,
             rarity: u.rarity,
             badgeText: u.badgeText,
+            stacks: typeof u.currentStacks === 'number' ? u.currentStacks : Number(p.upgrades?.[u.id]) || 0,
+            maxStacks: Number.isFinite(u.maxStacks) ? u.maxStacks : 3,
           }))
         : [],
       pendingAnomaly: sim?.pendingAnomaly
@@ -1389,6 +1420,14 @@ function initApp() {
         : null,
       ai: getAITelemetry(),
       perf: { fps: perfStats.fps, simMs: perfStats.simMs, renderMs: perfStats.renderMs },
+      capture: {
+        active: captureActive,
+        width: captureCanvas?.width || 0,
+        height: captureCanvas?.height || 0,
+        mimeType: captureMimeType || '',
+        fps: captureFps,
+        droppedBackpressure: captureDroppedBackpressure,
+      },
     };
   }
 
@@ -1419,13 +1458,30 @@ function initApp() {
       ws.addEventListener('open', () => {
         bridgeConnected = true;
         bridgeReconnectDelayMs = 2000;
+        const preferredMime = captureMimeType || pickSupportedMediaMime();
+        const preferredCodec = /avc1|h264/i.test(preferredMime) ? 'h264' : 'webm';
         sendBridgeMessage({
           type: 'hello',
           version: 2,
           broadcast: isBroadcastMode,
           capture: isCaptureMode,
           resolution: captureResolution,
+          codec: preferredCodec,
+          mimeType: preferredMime || 'video/webm',
+          fps: captureFps,
+          videoBitsPerSecond: resolveCaptureVideoBitsPerSecond(),
         });
+        if (captureActive) {
+          sendBridgeMessage({
+            type: 'media_init',
+            codec: preferredCodec,
+            mimeType: preferredMime || 'video/webm',
+            width: captureCanvas?.width || captureResolution.w,
+            height: captureCanvas?.height || captureResolution.h,
+            fps: captureFps,
+            videoBitsPerSecond: resolveCaptureVideoBitsPerSecond(),
+          });
+        }
         pushTacticalFeed('Local Broadcast Bridge connected.', 'info');
         if (isCaptureMode && !captureActive) {
           startBroadcastCapture(mediaUrlParam || deriveMediaWsUrl(normalized));
@@ -1463,8 +1519,16 @@ function initApp() {
           setAIPosture(msg.posture, msg.reason || 'Bridge tactical override.', 12000);
         } else if (msg.type === 'start_capture') {
           startBroadcastCapture(msg.mediaUrl || mediaUrlParam || deriveMediaWsUrl(normalized));
+        } else if (msg.type === 'restart_capture') {
+          const nextUrl = msg.mediaUrl || captureTargetUrl || mediaUrlParam || deriveMediaWsUrl(normalized);
+          stopBroadcastCapture({ keepReconnect: false });
+          if (nextUrl) {
+            window.setTimeout(() => {
+              startBroadcastCapture(nextUrl);
+            }, 250);
+          }
         } else if (msg.type === 'stop_capture') {
-          stopBroadcastCapture();
+          stopBroadcastCapture({ keepReconnect: false });
         }
       });
 
@@ -1524,6 +1588,30 @@ function initApp() {
     }
   }
 
+  function drawBroadcastWrappedText(ctx, text, x, y, maxWidth, lineHeight, maxLines) {
+    const words = String(text || '').split(/\s+/).filter(Boolean);
+    let line = '';
+    let drawn = 0;
+    let curY = y;
+    for (let i = 0; i < words.length; i += 1) {
+      const candidate = line ? `${line} ${words[i]}` : words[i];
+      if (ctx.measureText(candidate).width > maxWidth && line) {
+        ctx.fillText(line, x, curY);
+        drawn += 1;
+        if (drawn >= maxLines) return curY + lineHeight;
+        line = words[i];
+        curY += lineHeight;
+      } else {
+        line = candidate;
+      }
+    }
+    if (line && drawn < maxLines) {
+      ctx.fillText(line, x, curY);
+      curY += lineHeight;
+    }
+    return curY;
+  }
+
   function renderBroadcastCaptureComposite(sim) {
     if (!captureActive || !captureCtx || !captureCanvas || !canvas) return;
 
@@ -1540,7 +1628,7 @@ function initApp() {
     ctx.fillStyle = '#05070f';
     ctx.fillRect(0, 0, 1280, 720);
 
-    // 2. Top Studio Bar (1280 x 44)
+    // 2. Top Studio Bar (1280 x 44) with dynamic measureText() layout (zero collisions!)
     ctx.fillStyle = '#0a1022';
     ctx.fillRect(0, 0, 1280, 44);
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
@@ -1551,48 +1639,78 @@ function initApp() {
     ctx.stroke();
 
     ctx.textBaseline = 'middle';
-    ctx.font = '800 15px ui-monospace, Menlo, Consolas, monospace';
+    let topX = 16;
+    ctx.font = '800 14px ui-monospace, Menlo, Consolas, monospace';
     ctx.fillStyle = '#f1f5f9';
-    ctx.fillText('AETHER RIFT v2.0', 18, 22);
+    const titleStr = 'AETHER RIFT v2.0';
+    ctx.fillText(titleStr, topX, 22);
+    topX += Math.ceil(ctx.measureText(titleStr).width) + 12;
 
-    // Live badge (dynamically measured width so right edge never crowds text)
-    const pillText = 'LIVE · DUAL-BRAIN AI';
-    ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
-    const pillX = 180;
-    const pillW = Math.max(164, Math.ceil(ctx.measureText(pillText).width) + 26);
+    const resBadge = ch >= 2160 ? '4K UHD' : ch >= 1440 ? '1440P' : ch >= 1080 ? '1080P' : '720P';
+    const pillText = `LIVE · ${resBadge} ${captureFps}FPS`;
+    ctx.font = '800 10.5px ui-monospace, Menlo, Consolas, monospace';
+    const pillW = Math.max(134, Math.ceil(ctx.measureText(pillText).width) + 20);
     ctx.fillStyle = 'rgba(225, 29, 72, 0.28)';
-    drawCaptureRoundedRect(ctx, pillX, 11, pillW, 22, 11);
+    drawCaptureRoundedRect(ctx, topX, 11, pillW, 22, 11);
     ctx.fill();
     ctx.strokeStyle = '#fb7185';
     ctx.stroke();
     ctx.fillStyle = '#fecdd3';
-    ctx.fillText(pillText, pillX + 13, 22);
+    ctx.fillText(pillText, topX + 10, 22);
+    topX += pillW + 16;
 
-    // Top bar metrics
     const p = sim?.player || {};
-    ctx.font = '700 13px ui-monospace, Menlo, Consolas, monospace';
-    ctx.fillStyle = '#7dd3fc';
-    ctx.fillText(`SCORE ${formatScore(sim?.score || 0)}`, Math.max(364, pillX + pillW + 18), 22);
-    ctx.fillStyle = '#f1f5f9';
-    ctx.fillText(`W${sim?.wave || 1} · LOOP ${formatLoopRoman(sim?.loopCount || 1)}`, 540, 22);
-    ctx.fillStyle = (p.hp || 0) <= 1 && (p.aegisShield || 0) <= 0 ? '#fb7185' : '#38bdf8';
-    const aegisStr = (p.aegisShield || 0) > 0 ? `+${p.aegisShield} AEGIS` : '';
-    ctx.fillText(`HULL ${p.hp || 0}/${p.maxHp || 5} ${aegisStr}`, 690, 22);
-    ctx.fillStyle = '#a78bfa';
+    const aegisStr = (p.aegisShield || 0) > 0 ? `+${p.aegisShield} AEG` : '';
     const cPct = Math.round(((p.chrono || 0) / Math.max(1, p.chronoMax || CHRONO_MAX)) * 100);
-    ctx.fillText(`CHRONO ${cPct}%`, 870, 22);
-    ctx.fillStyle = '#fbbf24';
-    ctx.fillText(`COMBO ${formatCombo(p.combo || 1)}`, 995, 22);
-    ctx.fillStyle = '#34d399';
-    ctx.fillText(aiPilot.posture, 1140, 22);
+    const topMetrics = [
+      { text: `SCORE ${formatScore(sim?.score || 0)}`, color: '#7dd3fc' },
+      { text: `W${sim?.wave || 1}·L${formatLoopRoman(sim?.loopCount || 1)}`, color: '#f1f5f9' },
+      {
+        text: `HULL ${p.hp || 0}/${p.maxHp || 5}${aegisStr ? ` ${aegisStr}` : ''}`,
+        color: (p.hp || 0) <= 1 && (p.aegisShield || 0) <= 0 ? '#fb7185' : '#38bdf8',
+      },
+      { text: `CHR ${cPct}%`, color: '#a78bfa' },
+      { text: `COMBO ${formatCombo(p.combo || 0)}`, color: '#fbbf24' },
+    ];
 
-    // 3. Main 16:9 Arena Stage (944 x 531 at x=16, y=56)
-    const ax = 16;
-    const ay = 56;
-    const aw = 944;
-    const ah = 531;
+    ctx.font = '700 12.5px ui-monospace, Menlo, Consolas, monospace';
+    for (let i = 0; i < topMetrics.length; i += 1) {
+      const m = topMetrics[i];
+      const w = Math.ceil(ctx.measureText(m.text).width);
+      if (topX + w > 1132) break;
+      ctx.fillStyle = m.color;
+      ctx.fillText(m.text, topX, 22);
+      topX += w + 18;
+    }
+
+    // Right-aligned posture pill in top bar
+    const postureLabel = aiPilot.posture;
+    ctx.font = '800 11.5px ui-monospace, Menlo, Consolas, monospace';
+    const postW = Math.ceil(ctx.measureText(postureLabel).width) + 20;
+    const postX = 1264 - postW;
+    ctx.fillStyle = 'rgba(52, 211, 153, 0.16)';
+    drawCaptureRoundedRect(ctx, postX, 11, postW, 22, 6);
+    ctx.fill();
+    ctx.strokeStyle = '#34d399';
+    ctx.stroke();
+    ctx.fillStyle = '#6ee7b7';
+    ctx.fillText(postureLabel, postX + 10, 22);
+
+    // 3. Main Exact-16:9 Arena Stage (960 x 540 at x=14, y=54 -> 2880x1620 exact in 4K!)
+    // Crop strictly to renderer's logical arena viewport to guarantee 0.00% aspect squash!
+    const ax = 14;
+    const ay = 54;
+    const aw = 960;
+    const ah = 540;
     try {
-      ctx.drawImage(canvas, 0, 0, canvas.width, canvas.height, ax, ay, aw, ah);
+      const vp = renderer?.viewport;
+      const cropW = vp && vp.physScale > 0 ? Math.min(canvas.width, ARENA_W * vp.physScale) : canvas.width;
+      const cropH = vp && vp.physScale > 0 ? Math.min(canvas.height, ARENA_H * vp.physScale) : canvas.height;
+      const cropX = vp && vp.physScale > 0 ? Math.max(0, vp.physOffsetX) : 0;
+      const cropY = vp && vp.physScale > 0 ? Math.max(0, vp.physOffsetY) : 0;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(canvas, cropX, cropY, cropW, cropH, ax, ay, aw, ah);
     } catch {
       // Canvas may not be drawable yet
     }
@@ -1600,98 +1718,162 @@ function initApp() {
     ctx.lineWidth = 1.5;
     ctx.strokeRect(ax, ay, aw, ah);
 
+    const voteCounts = activeVoteState.votes || {};
+
     // If Upgrade Draft or Anomaly Modal is open, composite crisp broadcast cards right onto the video stream!
     if (sim && sim.status === 'upgrade_draft' && Array.isArray(sim.pendingUpgrades) && sim.pendingUpgrades.length > 0) {
-      ctx.fillStyle = 'rgba(5, 8, 18, 0.84)';
-      ctx.fillRect(ax + 12, ay + 64, aw - 24, 390);
+      const boxX = ax + 14;
+      const boxY = ay + 46;
+      const boxW = aw - 28;
+      const boxH = 446;
+      ctx.fillStyle = 'rgba(5, 8, 18, 0.88)';
+      drawCaptureRoundedRect(ctx, boxX, boxY, boxW, boxH, 10);
+      ctx.fill();
       ctx.strokeStyle = '#38bdf8';
       ctx.lineWidth = 1.5;
-      ctx.strokeRect(ax + 12, ay + 64, aw - 24, 390);
+      ctx.stroke();
 
       ctx.fillStyle = '#7dd3fc';
       ctx.font = '800 18px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`RIFT RESONANCE — WAVE ${sim.wave} DRAFT`, ax + 32, ay + 96);
+      ctx.fillText(`RIFT RESONANCE — WAVE ${sim.wave} DRAFT`, boxX + 20, boxY + 28);
+
+      const rerollsLeft = Math.max(0, Math.floor(p.rerolls || 0));
+      const banishesLeft = Math.max(0, Math.floor(p.banishes || 0));
+      const msLeft = Math.max(0, aiDraftCommitDeadlineMs - Date.now());
+      const secLeftStr = msLeft > 0 ? `${(msLeft / 1000).toFixed(1)}s` : 'LOCKING';
+      ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillStyle = rerollsLeft > 0 ? '#38bdf8' : '#64748b';
+      ctx.fillText(`!reroll (${rerollsLeft})`, boxX + boxW - 328, boxY + 28);
+      ctx.fillStyle = banishesLeft > 0 ? '#fb7185' : '#64748b';
+      ctx.fillText(`!banish (${banishesLeft})`, boxX + boxW - 224, boxY + 28);
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillText(`LOCK: ${secLeftStr}`, boxX + boxW - 110, boxY + 28);
+
+      const totalWait = Math.max(1000, getEffectiveDraftWaitMs());
+      const frac = Math.max(0, Math.min(1, msLeft / totalWait));
+      ctx.fillStyle = '#14203b';
+      ctx.fillRect(boxX + 20, boxY + 46, boxW - 40, 5);
+      ctx.fillStyle = frac < 0.25 ? '#fb7185' : '#38bdf8';
+      ctx.fillRect(boxX + 20, boxY + 46, (boxW - 40) * frac, 5);
 
       ctx.fillStyle = '#a7f3d0';
       ctx.font = '700 12px ui-monospace, Menlo, Consolas, monospace';
-      const rationale = aiPlannedDraftDecision?.reason || 'AI Brain-2 evaluating build synergies…';
-      ctx.fillText(rationale.slice(0, 96), ax + 32, ay + 122);
+      const rationale = aiPlannedDraftDecision?.reason || 'Vote !1 !2 !3 !reroll !banish 1-3 in chat — AI syncing…';
+      ctx.fillText(rationale.slice(0, 102), boxX + 20, boxY + 68);
 
       const cards = sim.pendingUpgrades;
-      const cardW = 282;
-      const cardGap = 18;
-      const startX = ax + 32;
+      const cardGap = 16;
+      const cardW = Math.floor((boxW - 40 - cardGap * 2) / 3);
+      const startX = boxX + 20;
       for (let i = 0; i < cards.length; i += 1) {
         const u = cards[i];
         const cx = startX + i * (cardW + cardGap);
-        const cy = ay + 144;
-        const chCard = 286;
-        const isSelected =
+        const cy = boxY + 86;
+        const chCard = 340;
+        const isPickSelected =
           aiPlannedDraftDecision &&
-          (aiPlannedDraftDecision.kind === 'pick' || aiPlannedDraftDecision.kind === 'banish') &&
+          aiPlannedDraftDecision.kind === 'pick' &&
+          aiPlannedDraftDecision.index === i;
+        const isBanishSelected =
+          aiPlannedDraftDecision &&
+          aiPlannedDraftDecision.kind === 'banish' &&
           aiPlannedDraftDecision.index === i;
 
         ctx.fillStyle = u.tier === 2 ? '#2b1e0a' : u.tier === 4 ? '#2d0c18' : '#0f1830';
         drawCaptureRoundedRect(ctx, cx, cy, cardW, chCard, 10);
         ctx.fill();
-        ctx.strokeStyle = isSelected ? '#34d399' : u.tier === 2 ? '#fbbf24' : u.tier === 4 ? '#fb7185' : '#38bdf8';
-        ctx.lineWidth = isSelected ? 3 : 1.5;
+        ctx.strokeStyle = isBanishSelected
+          ? '#fb7185'
+          : isPickSelected
+            ? '#34d399'
+            : u.tier === 2
+              ? '#fbbf24'
+              : u.tier === 4
+                ? '#fb7185'
+                : '#38bdf8';
+        ctx.lineWidth = isPickSelected || isBanishSelected ? 3.2 : 1.5;
         ctx.stroke();
 
-        ctx.fillStyle = '#fbbf24';
+        ctx.fillStyle = u.tier === 4 ? '#fda4af' : '#fbbf24';
         ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
-        ctx.fillText(`[${i + 1}] ${formatUpgradeRarityLabel(u)}`, cx + 14, cy + 26);
+        ctx.fillText(`[${i + 1}] ${formatUpgradeRarityLabel(u)}`, cx + 14, cy + 24);
+
+        const cardVotes = Number(voteCounts[`!${i + 1}`]) || 0;
+        if (cardVotes > 0) {
+          const vLabel = `${cardVotes} VOTE${cardVotes > 1 ? 'S' : ''}`;
+          ctx.font = '800 10px ui-monospace, Menlo, Consolas, monospace';
+          const vw = Math.ceil(ctx.measureText(vLabel).width) + 12;
+          ctx.fillStyle = 'rgba(52, 211, 153, 0.25)';
+          drawCaptureRoundedRect(ctx, cx + cardW - vw - 12, cy + 14, vw, 18, 9);
+          ctx.fill();
+          ctx.fillStyle = '#6ee7b7';
+          ctx.fillText(vLabel, cx + cardW - vw - 6, cy + 23);
+        }
 
         ctx.fillStyle = '#f1f5f9';
         ctx.font = '800 16px ui-sans-serif, system-ui, sans-serif';
-        ctx.fillText(String(u.name || '').slice(0, 26), cx + 14, cy + 56);
+        ctx.fillText(String(u.name || '').slice(0, 26), cx + 14, cy + 54);
 
         ctx.fillStyle = '#cbd5e1';
-        ctx.font = '500 12px ui-sans-serif, system-ui, sans-serif';
-        const words = String(u.description || '').split(' ');
-        let line = '';
-        let ly = cy + 84;
-        for (let w = 0; w < words.length; w += 1) {
-          const test = line ? `${line} ${words[w]}` : words[w];
-          if (test.length > 34) {
-            ctx.fillText(line, cx + 14, ly);
-            line = words[w];
-            ly += 18;
-            if (ly > cy + 225) break;
-          } else {
-            line = test;
-          }
-        }
-        if (line && ly <= cy + 225) ctx.fillText(line, cx + 14, ly);
+        ctx.font = '500 12.5px ui-sans-serif, system-ui, sans-serif';
+        const nextY = drawBroadcastWrappedText(ctx, u.description || '', cx + 14, cy + 84, cardW - 28, 18, 6);
 
-        ctx.fillStyle = '#fbbf24';
+        const hint = getUpgradeHintText(u);
+        if (hint) {
+          ctx.fillStyle = u.tier === 4 ? '#fda4af' : '#fde68a';
+          ctx.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
+          drawBroadcastWrappedText(ctx, hint, cx + 14, Math.max(nextY + 8, cy + 216), cardW - 28, 16, 3);
+        }
+
+        ctx.fillStyle = isBanishSelected ? '#fda4af' : isPickSelected ? '#6ee7b7' : '#fbbf24';
         ctx.font = '800 12px ui-monospace, Menlo, Consolas, monospace';
-        ctx.fillText(formatUpgradeStackLabel(u, p.upgrades), cx + 14, cy + chCard - 22);
+        const footerTag = isBanishSelected
+          ? 'BANISHING CARD'
+          : isPickSelected
+            ? 'SELECTED'
+            : formatUpgradeStackLabel(u, p.upgrades);
+        ctx.fillText(footerTag, cx + 14, cy + chCard - 20);
+        if (isPickSelected || isBanishSelected) {
+          ctx.fillStyle = '#94a3b8';
+          const stLabel = formatUpgradeStackLabel(u, p.upgrades);
+          ctx.fillText(stLabel, cx + cardW - Math.ceil(ctx.measureText(stLabel).width) - 14, cy + chCard - 20);
+        }
       }
     } else if (sim && sim.status === 'anomaly_event' && sim.pendingAnomaly) {
       const anom = sim.pendingAnomaly;
-      ctx.fillStyle = 'rgba(10, 8, 26, 0.88)';
-      ctx.fillRect(ax + 30, ay + 84, aw - 60, 340);
+      const boxX = ax + 24;
+      const boxY = ay + 68;
+      const boxW = aw - 48;
+      const boxH = 384;
+      ctx.fillStyle = 'rgba(10, 8, 26, 0.90)';
+      drawCaptureRoundedRect(ctx, boxX, boxY, boxW, boxH, 10);
+      ctx.fill();
       ctx.strokeStyle = '#a78bfa';
       ctx.lineWidth = 2;
-      ctx.strokeRect(ax + 30, ay + 84, aw - 60, 340);
+      ctx.stroke();
 
       ctx.fillStyle = '#ddd6fe';
       ctx.font = '800 18px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`SECTOR ANOMALY · ${anom.title}`, ax + 50, ay + 118);
+      ctx.fillText(`SECTOR ANOMALY · ${anom.title}`, boxX + 22, boxY + 30);
+
+      const msLeft = Math.max(0, aiDraftCommitDeadlineMs - Date.now());
+      ctx.fillStyle = '#fbbf24';
+      ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`VOTE !1 / !2 · ${(msLeft / 1000).toFixed(1)}s`, boxX + boxW - 155, boxY + 30);
 
       ctx.fillStyle = '#cbd5e1';
       ctx.font = '600 13px ui-sans-serif, system-ui, sans-serif';
-      ctx.fillText(String(anom.transmission || '').slice(0, 96), ax + 50, ay + 148);
+      drawBroadcastWrappedText(ctx, anom.transmission || '', boxX + 22, boxY + 60, boxW - 44, 19, 2);
 
       const choices = anom.choices || [];
+      const cardW = Math.floor((boxW - 60) / 2);
       for (let i = 0; i < choices.length; i += 1) {
         const c = choices[i];
-        const cx = ax + 50 + i * 428;
-        const cy = ay + 178;
+        const cx = boxX + 22 + i * (cardW + 16);
+        const cy = boxY + 114;
         const isSel = aiPlannedDraftDecision?.kind === 'anomaly' && aiPlannedDraftDecision.index === i;
         ctx.fillStyle = '#141936';
-        drawCaptureRoundedRect(ctx, cx, cy, 412, 210, 10);
+        drawCaptureRoundedRect(ctx, cx, cy, cardW, 244, 10);
         ctx.fill();
         ctx.strokeStyle = isSel ? '#34d399' : '#a78bfa';
         ctx.lineWidth = isSel ? 3 : 1.5;
@@ -1705,30 +1887,33 @@ function initApp() {
         ctx.fillText(String(c.label || '').slice(0, 34), cx + 16, cy + 62);
         ctx.fillStyle = '#cbd5e1';
         ctx.font = '500 13px ui-sans-serif, system-ui, sans-serif';
-        ctx.fillText(String(c.effectSummary || '').slice(0, 52), cx + 16, cy + 98);
+        drawBroadcastWrappedText(ctx, c.effectSummary || '', cx + 16, cy + 96, cardW - 32, 20, 5);
       }
     } else if (appPhase === 'game_over' && broadcastRestartRemaining > 0) {
-      ctx.fillStyle = 'rgba(8, 13, 28, 0.9)';
-      drawCaptureRoundedRect(ctx, ax + 180, ay + 175, aw - 360, 175, 12);
+      ctx.fillStyle = 'rgba(8, 13, 28, 0.92)';
+      drawCaptureRoundedRect(ctx, ax + 160, ay + 160, aw - 320, 210, 12);
       ctx.fill();
       ctx.strokeStyle = '#fbbf24';
       ctx.lineWidth = 2;
       ctx.stroke();
 
       ctx.fillStyle = '#fbbf24';
-      ctx.font = '800 16px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`RUN #${marathonStats.runNumber} COMPLETE · AR2 HASH ${sim?.stateHash || '00000000'}`, ax + 206, ay + 212);
+      ctx.font = '800 15px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`RUN #${marathonStats.runNumber} COMPLETE · AR2 HASH ${sim?.stateHash || '00000000'}`, ax + 188, ay + 198);
       ctx.fillStyle = '#f1f5f9';
       ctx.font = '800 22px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`SCORE ${formatScore(sim?.score || 0)}  ·  WAVE ${sim?.wave || 1}`, ax + 206, ay + 258);
+      ctx.fillText(`SCORE ${formatScore(sim?.score || 0)} · W${sim?.wave || 1} LOOP ${formatLoopRoman(sim?.loopCount || 1)}`, ax + 188, ay + 244);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '700 13px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`KILLS ${formatScore(sim?.kills || 0)} · MAX COMBO ${formatCombo(p.maxCombo || 0)}`, ax + 188, ay + 282);
       ctx.fillStyle = '#7dd3fc';
       ctx.font = '700 14px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`AUTO-DEPLOYING NEXT RUN IN ${broadcastRestartRemaining}s…`, ax + 206, ay + 310);
+      ctx.fillText(`AUTO-DEPLOYING NEXT RUN IN ${broadcastRestartRemaining}s…`, ax + 188, ay + 328);
     }
 
-    // 4. Bottom Live Ticker Bar (944 x 110 at x=16, y=598)
+    // 4. Bottom Live Ticker Bar (960 x 106 at x=14, y=602)
     ctx.fillStyle = '#0b1226';
-    drawCaptureRoundedRect(ctx, 16, 598, 944, 110, 8);
+    drawCaptureRoundedRect(ctx, 14, 602, 960, 106, 8);
     ctx.fill();
     ctx.strokeStyle = 'rgba(125, 211, 252, 0.3)';
     ctx.lineWidth = 1;
@@ -1737,78 +1922,85 @@ function initApp() {
     ctx.fillStyle = '#7dd3fc';
     ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
     const biomeLabel = `${sim?.biome?.name || 'ACCRETION RIM'} · ${sim?.activeMutator?.name || 'STANDARD GRAVITY'}`;
-    ctx.fillText(`SECTOR: ${biomeLabel}`, 30, 616);
+    ctx.fillText(`SECTOR: ${biomeLabel}`, 28, 620);
 
     ctx.fillStyle = '#94a3b8';
-    ctx.fillText('COMMANDS: !1 !2 !3 · !reroll · !aggro !graze !survive !boss', 515, 616);
+    ctx.fillText('CHAT: !1 !2 !3 · !reroll · !banish 1-3 · !aggro !graze !survive !boss', 466, 620);
 
     for (let i = 0; i < Math.min(3, tacticalFeed.length); i += 1) {
       ctx.fillStyle = i === 0 ? '#f1f5f9' : '#94a3b8';
       ctx.font = '600 12px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`▸ ${tacticalFeed[i].text.slice(0, 108)}`, 30, 642 + i * 22);
+      ctx.fillText(`▸ ${tacticalFeed[i].text.slice(0, 110)}`, 28, 646 + i * 21);
     }
 
-    // 5. Right Studio Cockpit Panel (292 x 652 at x=974, y=56)
-    const rx = 974;
+    // 5. Right Studio Cockpit Panel (282 x 654 at x=984, y=54)
+    const rx = 984;
+    const rw = 282;
     ctx.fillStyle = '#0a1022';
-    drawCaptureRoundedRect(ctx, rx, 56, 290, 652, 8);
+    drawCaptureRoundedRect(ctx, rx, 54, rw, 654, 8);
     ctx.fill();
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
     ctx.stroke();
 
-    ctx.fillStyle = '#94a3b8';
     ctx.font = '800 10px ui-monospace, Menlo, Consolas, monospace';
-    ctx.fillText('AI THREAT DENSITY', rx + 14, 78);
+    ctx.fillStyle = bridgeConnected ? '#34d399' : '#fbbf24';
+    ctx.fillText(bridgeConnected ? '● STUDIO BRIDGE LIVE' : '● AUTONOMOUS PILOT', rx + 14, 72);
+    ctx.fillStyle = '#7dd3fc';
+    const fpsText = `${perfStats.fps || captureFps} FPS`;
+    ctx.fillText(fpsText, rx + rw - Math.ceil(ctx.measureText(fpsText).width) - 14, 72);
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText('AI THREAT DENSITY', rx + 14, 94);
     const dPct = Math.round(Math.max(0, Math.min(1, Number(lastAITelemetry?.dangerLevel) || 0)) * 100);
     ctx.fillStyle = dPct > 70 ? '#fb7185' : dPct > 40 ? '#fbbf24' : '#34d399';
-    ctx.fillText(`${dPct}%`, rx + 242, 78);
+    ctx.fillText(`${dPct}%`, rx + rw - 42, 94);
     ctx.fillStyle = '#15213b';
-    ctx.fillRect(rx + 14, 90, 262, 8);
+    ctx.fillRect(rx + 14, 105, rw - 28, 7);
     ctx.fillStyle = dPct > 70 ? '#e11d48' : dPct > 40 ? '#fbbf24' : '#34d399';
-    ctx.fillRect(rx + 14, 90, (262 * dPct) / 100, 8);
+    ctx.fillRect(rx + 14, 105, ((rw - 28) * dPct) / 100, 7);
 
     // Build Tree in Capture Panel
     ctx.fillStyle = '#94a3b8';
-    ctx.fillText('LIVE BUILD TREE', rx + 14, 122);
-    let by = 144;
+    ctx.fillText('LIVE BUILD TREE', rx + 14, 130);
+    let by = 150;
     const syns = Array.isArray(p.synergies) ? p.synergies : [];
-    for (let i = 0; i < syns.length && by < 360; i += 1) {
+    for (let i = 0; i < syns.length && by < 325; i += 1) {
       ctx.fillStyle = '#fef08a';
       ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
       ctx.fillText(`★ ${getUpgradeById(syns[i])?.name || syns[i]}`, rx + 14, by);
-      by += 18;
+      by += 17;
     }
     const pacts = Array.isArray(p.pacts) ? p.pacts : [];
-    for (let i = 0; i < pacts.length && by < 360; i += 1) {
+    for (let i = 0; i < pacts.length && by < 325; i += 1) {
       ctx.fillStyle = '#fda4af';
       ctx.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
       ctx.fillText(`☠ ${getUpgradeById(pacts[i])?.name || pacts[i]}`, rx + 14, by);
-      by += 18;
+      by += 17;
     }
     const ascEntries = Object.entries(p.ascensions || {}).filter(([, v]) => v > 0);
-    for (let i = 0; i < ascEntries.length && by < 380; i += 1) {
+    for (let i = 0; i < ascEntries.length && by < 340; i += 1) {
       const [id, v] = ascEntries[i];
       const def = getUpgradeById(id);
       ctx.fillStyle = '#fed7aa';
       ctx.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
       ctx.fillText(`▲ ${def?.name || id} +${v}`, rx + 14, by);
-      by += 17;
+      by += 16;
     }
     const mods = Object.entries(p.upgrades || {})
       .filter(([, v]) => v > 0)
       .sort((a, b) => b[1] - a[1])
-      .slice(0, 7);
-    for (let i = 0; i < mods.length && by < 398; i += 1) {
+      .slice(0, 6);
+    for (let i = 0; i < mods.length && by < 355; i += 1) {
       const [id, v] = mods[i];
       const def = getUpgradeById(id);
       ctx.fillStyle = '#7dd3fc';
-      ctx.font = '600 11px ui-monospace, Menlo, Consolas, monospace';
+      ctx.font = '600 10.5px ui-monospace, Menlo, Consolas, monospace';
       ctx.fillText(`• ${def?.name || id} (${v}/${def?.maxStacks || 3})`, rx + 14, by);
-      by += 17;
+      by += 16;
     }
     if (syns.length === 0 && pacts.length === 0 && ascEntries.length === 0 && mods.length === 0) {
       ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
-      drawCaptureRoundedRect(ctx, rx + 14, 138, 262, 52, 6);
+      drawCaptureRoundedRect(ctx, rx + 14, 142, rw - 28, 48, 6);
       ctx.fill();
       ctx.strokeStyle = 'rgba(56, 189, 248, 0.24)';
       ctx.lineWidth = 1;
@@ -1816,19 +2008,49 @@ function initApp() {
 
       ctx.fillStyle = '#94a3b8';
       ctx.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText('Awaiting Wave 1 Draft', rx + 24, 156);
+      ctx.fillText('Awaiting Wave 1 Draft', rx + 24, 159);
       ctx.fillStyle = '#7dd3fc';
       ctx.font = '600 10px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText('0/6 Synergies · 18 Modules Pool', rx + 24, 175);
+      ctx.fillText('0/6 Synergies · 18 Modules Pool', rx + 24, 177);
+    }
+
+    // Live Viewer Votes Bar Section (visible directly on YouTube & Twitch video!)
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '800 10px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillText('LIVE VIEWER VOTES', rx + 14, 378);
+    const activeVoteEntries = Object.entries(voteCounts)
+      .filter(([, v]) => Number(v) > 0)
+      .sort((a, b) => Number(b[1]) - Number(a[1]))
+      .slice(0, 4);
+    const totalVoteSum = activeVoteEntries.reduce((acc, [, v]) => acc + Number(v), 0);
+    if (totalVoteSum > 0) {
+      for (let i = 0; i < activeVoteEntries.length; i += 1) {
+        const [cmd, cnt] = activeVoteEntries[i];
+        const vy = 398 + i * 20;
+        const pct = Math.min(1, Number(cnt) / totalVoteSum);
+        ctx.fillStyle = '#e2e8f0';
+        ctx.font = '700 10.5px ui-monospace, Menlo, Consolas, monospace';
+        ctx.fillText(cmd.slice(0, 10), rx + 14, vy);
+        ctx.fillStyle = '#16213e';
+        ctx.fillRect(rx + 84, vy - 5, 146, 9);
+        ctx.fillStyle = cmd.startsWith('!banish') ? '#fb7185' : cmd === '!reroll' ? '#fbbf24' : '#34d399';
+        ctx.fillRect(rx + 84, vy - 5, Math.max(4, Math.round(146 * pct)), 9);
+        ctx.fillStyle = '#cbd5e1';
+        ctx.fillText(String(cnt), rx + 238, vy);
+      }
+    } else {
+      ctx.fillStyle = '#64748b';
+      ctx.font = '600 10.5px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText('Vote !1 !2 !3 !reroll · !aggro !boss', rx + 14, 398);
     }
 
     // Live Chat in Capture Panel
     ctx.fillStyle = '#94a3b8';
     ctx.font = '800 10px ui-monospace, Menlo, Consolas, monospace';
-    ctx.fillText('LIVE VIEWER CHAT', rx + 14, 430);
+    ctx.fillText('LIVE VIEWER CHAT', rx + 14, 492);
     if (liveChatItems.length === 0) {
       ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
-      drawCaptureRoundedRect(ctx, rx + 14, 444, 262, 74, 6);
+      drawCaptureRoundedRect(ctx, rx + 14, 506, rw - 28, 70, 6);
       ctx.fill();
       ctx.strokeStyle = 'rgba(167, 139, 250, 0.28)';
       ctx.lineWidth = 1;
@@ -1836,27 +2058,27 @@ function initApp() {
 
       ctx.fillStyle = '#cbd5e1';
       ctx.font = '700 10.5px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText('YouTube & Twitch Live Chat Ready', rx + 24, 463);
+      ctx.fillText('YouTube & Twitch Live Chat Ready', rx + 24, 524);
       ctx.fillStyle = '#7dd3fc';
       ctx.font = '600 10px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText('Type !1 !2 !3 !reroll', rx + 24, 483);
+      ctx.fillText('Type !1 !2 !3 !reroll !banish', rx + 24, 544);
       ctx.fillStyle = '#a78bfa';
-      ctx.fillText('!aggro !graze !survive !boss', rx + 24, 501);
+      ctx.fillText('!aggro !graze !survive !boss', rx + 24, 562);
     } else {
       for (let i = 0; i < Math.min(5, liveChatItems.length); i += 1) {
         const msg = liveChatItems[i];
         ctx.fillStyle = msg.platform === 'youtube' ? '#fda4af' : '#ddd6fe';
-        ctx.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
+        ctx.font = '700 10.5px ui-monospace, Menlo, Consolas, monospace';
         const prefix = msg.platform === 'youtube' ? '[YT]' : '[TTV]';
-        ctx.fillText(`${prefix} ${msg.user}: ${msg.text}`.slice(0, 38), rx + 14, 452 + i * 20);
+        ctx.fillText(`${prefix} ${msg.user}: ${msg.text}`.slice(0, 36), rx + 14, 514 + i * 20);
       }
     }
 
     // Marathon Footer in Capture Panel
     ctx.fillStyle = '#060a16';
-    ctx.fillRect(rx + 10, 646, 270, 50);
+    ctx.fillRect(rx + 10, 646, rw - 20, 52);
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
-    ctx.strokeRect(rx + 10, 646, 270, 50);
+    ctx.strokeRect(rx + 10, 646, rw - 20, 52);
     ctx.fillStyle = '#7dd3fc';
     ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
     ctx.fillText(
@@ -1878,10 +2100,13 @@ function initApp() {
     if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
       return '';
     }
+    // Prefer hardware-accelerated H.264 High Profile (enables zero-reencode 4K60 stream-copy!)
     const candidates = [
-      'video/webm;codecs=vp8,opus',
+      'video/webm;codecs=avc1.640034,opus',
+      'video/webm;codecs=avc1.640033,opus',
+      'video/webm;codecs=h264,opus',
       'video/webm;codecs=vp9,opus',
-      'video/webm;codecs=vp8',
+      'video/webm;codecs=vp8,opus',
       'video/webm',
     ];
     for (let i = 0; i < candidates.length; i += 1) {
@@ -1892,8 +2117,26 @@ function initApp() {
     return '';
   }
 
-  function stopBroadcastCapture() {
+  function resolveCaptureVideoBitsPerSecond() {
+    if (Number.isFinite(captureVideoBpsParam) && captureVideoBpsParam >= 1_000_000) {
+      return Math.min(80_000_000, Math.round(captureVideoBpsParam));
+    }
+    if (captureResolution.h >= 2160) return 24_000_000;
+    if (captureResolution.h >= 1440) return 18_000_000;
+    if (captureResolution.h >= 1080) return 10_000_000;
+    return 5_500_000;
+  }
+
+  function stopBroadcastCapture(opts = {}) {
+    if (!opts.keepReconnect) {
+      captureWantActive = false;
+    }
+    if (captureReconnectTimer !== null) {
+      window.clearTimeout(captureReconnectTimer);
+      captureReconnectTimer = null;
+    }
     captureActive = false;
+    captureVideoTrack = null;
     if (captureMediaRecorder) {
       try {
         if (captureMediaRecorder.state !== 'inactive') {
@@ -1935,14 +2178,20 @@ function initApp() {
       return { ok: false, error: 'MediaRecorder API unavailable in this browser.' };
     }
 
-    stopBroadcastCapture();
+    stopBroadcastCapture({ keepReconnect: true });
+    captureWantActive = true;
 
     if (!captureCanvas) {
       captureCanvas = document.createElement('canvas');
       captureCanvas.width = captureResolution.w;
       captureCanvas.height = captureResolution.h;
       captureCtx = captureCanvas.getContext('2d', { alpha: false });
+    } else if (captureCanvas.width !== captureResolution.w || captureCanvas.height !== captureResolution.h) {
+      captureCanvas.width = captureResolution.w;
+      captureCanvas.height = captureResolution.h;
     }
+
+    handleResize();
 
     if (typeof audio.setLocalMonitorMuted === 'function') {
       audio.setLocalMonitorMuted(true);
@@ -1952,17 +2201,22 @@ function initApp() {
       audio.resume();
     }
 
-    // Draw initial frame immediately before calling captureStream
+    // Draw initial frame immediately before calling captureStream(0) + manual requestFrame()
     captureActive = true;
     renderBroadcastCaptureComposite(activeSim || previewSim);
 
     const videoStream =
       typeof captureCanvas.captureStream === 'function'
-        ? captureCanvas.captureStream(captureFps)
+        ? captureCanvas.captureStream(0)
         : canvas.captureStream(captureFps);
-    const audioStream = typeof audio.getMediaStream === 'function' ? audio.getMediaStream() : null;
+    const vTracks = videoStream.getVideoTracks();
+    captureVideoTrack = vTracks[0] || null;
+    if (captureVideoTrack && typeof captureVideoTrack.requestFrame === 'function') {
+      captureVideoTrack.requestFrame();
+    }
 
-    const tracks = [...videoStream.getVideoTracks()];
+    const audioStream = typeof audio.getMediaStream === 'function' ? audio.getMediaStream() : null;
+    const tracks = [...vTracks];
     if (audioStream && typeof audioStream.getAudioTracks === 'function') {
       tracks.push(...audioStream.getAudioTracks());
     }
@@ -1970,6 +2224,18 @@ function initApp() {
 
     captureMimeType = pickSupportedMediaMime();
     captureTargetUrl = targetUrl;
+    const inputCodec = /avc1|h264/i.test(captureMimeType) ? 'h264' : 'webm';
+    const targetVideoBps = resolveCaptureVideoBitsPerSecond();
+
+    sendBridgeMessage({
+      type: 'media_init',
+      codec: inputCodec,
+      mimeType: captureMimeType || 'video/webm',
+      width: captureCanvas.width,
+      height: captureCanvas.height,
+      fps: captureFps,
+      videoBitsPerSecond: targetVideoBps,
+    });
 
     try {
       const ws = new WebSocket(targetUrl);
@@ -1979,8 +2245,8 @@ function initApp() {
       ws.addEventListener('open', () => {
         try {
           const recOpts = {
-            videoBitsPerSecond: 4_500_000,
-            audioBitsPerSecond: 128_000,
+            videoBitsPerSecond: targetVideoBps,
+            audioBitsPerSecond: 192_000,
           };
           if (captureMimeType) {
             recOpts.mimeType = captureMimeType;
@@ -1990,6 +2256,7 @@ function initApp() {
           captureMediaRecorder = new MediaRecorder(captureCombinedStream);
         }
 
+        const MAX_WS_BUFFERED_BYTES = 16 * 1024 * 1024;
         captureMediaRecorder.addEventListener('dataavailable', (ev) => {
           if (
             ev.data &&
@@ -1997,6 +2264,10 @@ function initApp() {
             captureMediaWs &&
             captureMediaWs.readyState === WebSocket.OPEN
           ) {
+            if (captureMediaWs.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+              captureDroppedBackpressure += 1;
+              return;
+            }
             try {
               captureMediaWs.send(ev.data);
             } catch {
@@ -2006,20 +2277,31 @@ function initApp() {
         });
 
         captureMediaRecorder.start(250);
-        pushTacticalFeed(`Media capture streaming (${captureMimeType || 'webm'}) @ 60 FPS.`, 'info');
+        pushTacticalFeed(
+          `Capture LIVE: ${captureCanvas.width}×${captureCanvas.height}@${captureFps} (${inputCodec.toUpperCase()} ${(targetVideoBps / 1e6).toFixed(0)}M).`,
+          'info',
+        );
       });
 
       ws.addEventListener('close', () => {
         if (captureMediaWs === ws) {
-          stopBroadcastCapture();
+          stopBroadcastCapture({ keepReconnect: true });
+          if (captureWantActive) {
+            captureReconnectTimer = window.setTimeout(() => {
+              captureReconnectTimer = null;
+              if (captureWantActive) {
+                startBroadcastCapture(targetUrl);
+              }
+            }, 1500);
+          }
         }
       });
 
       ws.addEventListener('error', () => {
-        // Silent teardown on unavailable media receiver
+        // Handled by close reconnect timer
       });
     } catch (err) {
-      stopBroadcastCapture();
+      stopBroadcastCapture({ keepReconnect: false });
       return {
         ok: false,
         error: err instanceof Error ? err.message : 'Failed to open capture WebSocket.',
@@ -2301,19 +2583,31 @@ function initApp() {
     }
   }
 
+  function getEffectiveDraftWaitMs() {
+    if (Number.isFinite(draftWaitMsParam) && draftWaitMsParam >= 800) {
+      return Math.min(20000, Math.round(draftWaitMsParam));
+    }
+    if (isBroadcastMode && bridgeConnected) return AI_BROADCAST_DRAFT_WAIT_MS;
+    return AI_DRAFT_COMMIT_MS;
+  }
+
   function scheduleAIDraftTurn() {
     clearAIDraftTimers();
     if (!aiEnabled || !activeSim) return;
     if (activeSim.status !== 'upgrade_draft' && activeSim.status !== 'anomaly_event') return;
 
     aiPendingExternalDecision = null;
+    const commitDelayMs = getEffectiveDraftWaitMs();
+    aiDraftCommitDeadlineMs = Date.now() + commitDelayMs;
 
-    if (activeSim.status === 'upgrade_draft' && upgradeAiBanner) {
-      upgradeAiBanner.hidden = false;
-      upgradeAiBanner.textContent = 'DUAL-BRAIN AI — Evaluating 3-tier synergies & viewer votes…';
-    } else if (activeSim.status === 'anomaly_event' && anomalyAiBanner) {
-      anomalyAiBanner.hidden = false;
-      anomalyAiBanner.textContent = 'DUAL-BRAIN AI — Analyzing anomaly risk/reward matrix…';
+    if (!captureActive) {
+      if (activeSim.status === 'upgrade_draft' && upgradeAiBanner) {
+        upgradeAiBanner.hidden = false;
+        upgradeAiBanner.textContent = 'DUAL-BRAIN AI — Evaluating 3-tier synergies & viewer votes…';
+      } else if (activeSim.status === 'anomaly_event' && anomalyAiBanner) {
+        anomalyAiBanner.hidden = false;
+        anomalyAiBanner.textContent = 'DUAL-BRAIN AI — Analyzing anomaly risk/reward matrix…';
+      }
     }
 
     sendBridgeMessage({
@@ -2321,6 +2615,7 @@ function initApp() {
       status: activeSim.status,
       tick: activeSim.tick,
       wave: activeSim.wave,
+      commitDelayMs,
       pendingUpgrades: activeSim.pendingUpgrades || [],
       pendingAnomaly: activeSim.pendingAnomaly
         ? {
@@ -2349,6 +2644,7 @@ function initApp() {
 
     aiDraftCommitTimer = window.setTimeout(() => {
       aiDraftCommitTimer = null;
+      aiDraftCommitDeadlineMs = 0;
       if (!aiEnabled || !activeSim) return;
       if (activeSim.status !== 'upgrade_draft' && activeSim.status !== 'anomaly_event') return;
       const finalDecision =
@@ -2356,7 +2652,7 @@ function initApp() {
       aiPendingExternalDecision = null;
       aiPlannedDraftDecision = null;
       executePlannedAIDraftDecision(finalDecision);
-    }, AI_DRAFT_COMMIT_MS);
+    }, commitDelayMs);
   }
 
   // --- Upgraded 3-Tier Draft Modal (Reroll + Per-Card Banish) ---
@@ -2474,16 +2770,17 @@ function initApp() {
     inputController.setEnabled(false);
     syncHudActionAvailability();
 
-    if (upgradeAiBanner) {
-      upgradeAiBanner.hidden = !aiEnabled;
+    if (!isCaptureMode) {
+      if (upgradeAiBanner) {
+        upgradeAiBanner.hidden = !aiEnabled;
+      }
+      renderUpgradeDraftCards();
     }
-
-    renderUpgradeDraftCards();
 
     const choices = Array.isArray(activeSim.pendingUpgrades) ? activeSim.pendingUpgrades : [];
     announce(`Wave ${activeSim.wave} cleared. Choose one of ${choices.length} tactical upgrades, or press R to reroll.`);
 
-    if (!dialogUpgrade.open) {
+    if (!isCaptureMode && !dialogUpgrade.open) {
       dialogUpgrade.showModal();
     }
 
@@ -2672,7 +2969,7 @@ function initApp() {
 
     announce(`Sector anomaly: ${anomaly.title}. Press 1 or 2 to commit.`);
 
-    if (!dialogAnomaly.open) {
+    if (!isCaptureMode && !dialogAnomaly.open) {
       dialogAnomaly.showModal();
     }
 
@@ -2757,8 +3054,9 @@ function initApp() {
     const summary = getSimulationSummary(activeSim);
     syncLoreUnlocksFromSim(activeSim, []);
 
-    const encodedReplay = encodeCurrentRecorder();
-    lastReplayCode = encodedReplay;
+    // Skip heavyweight synchronous replay encoding in headless broadcast capture to avoid 4K frame drops / WS 1009
+    const encodedReplay = isCaptureMode ? '' : encodeCurrentRecorder();
+    lastReplayCode = encodedReplay || null;
     lastRunStateHash = encodedReplay ? summary.stateHash : null;
 
     marathonStats.bestWave = Math.max(marathonStats.bestWave, summary.wave || 1);
@@ -2782,12 +3080,15 @@ function initApp() {
     const updatedBoard = saveRunRecord(storage, record);
     const isTopRecord = updatedBoard.length > 0 && updatedBoard[0].id === record.id;
 
+    // Never push > 64 KiB replay blobs over /control WS (prevents WS 1009 frame-size disconnects on long runs)
+    const safeBridgeReplay =
+      typeof encodedReplay === 'string' && encodedReplay.length <= 65536 ? encodedReplay : '';
     sendBridgeMessage({
       type: 'event',
       eventType: 'game_over',
       runNumber: marathonStats.runNumber,
       summary,
-      replayCode: encodedReplay || '',
+      replayCode: safeBridgeReplay,
     });
 
     pushTacticalFeed(
@@ -3690,7 +3991,7 @@ function initApp() {
           input = inputController.sampleInput(activeSim.player.x, activeSim.player.y);
         }
 
-        if (recorder) {
+        if (recorder && (!isBroadcastMode || activeSim.tick < MAX_BROADCAST_REPLAY_TICKS)) {
           recorder.recordTick(input);
         }
 
@@ -3819,9 +4120,12 @@ function initApp() {
 
     if (captureActive) {
       renderBroadcastCaptureComposite(renderSim);
+      if (captureVideoTrack && typeof captureVideoTrack.requestFrame === 'function') {
+        captureVideoTrack.requestFrame();
+      }
+    } else {
+      syncHud(renderSim);
     }
-
-    syncHud(renderSim);
 
     // Send 4 Hz telemetry snapshots over local broadcast bridge when connected
     if (bridgeConnected && now - lastBridgeSnapshotMs >= 250) {
@@ -3834,15 +4138,32 @@ function initApp() {
   }
 
   function frameLoop(now) {
-    tickAndRender(now);
-    requestAnimationFrame(frameLoop);
+    if (!isCaptureMode) {
+      tickAndRender(now);
+      requestAnimationFrame(frameLoop);
+    }
   }
 
-  // Headless Chrome rAF throttling watchdog when ?broadcast=1 or ?capture=1
-  if (isBroadcastMode || isCaptureMode) {
+  // Drift-corrected true 60.000 FPS headless pacer when ?capture=1 (eliminates 30fps rAF throttle & FFmpeg dup frames!)
+  if (isCaptureMode) {
+    const frameIntervalMs = 1000 / captureFps;
+    let nextFrameAt = performance.now();
+    const runHeadlessPacer = () => {
+      const now = performance.now();
+      tickAndRender(now);
+      nextFrameAt += frameIntervalMs;
+      if (nextFrameAt < now - frameIntervalMs * 2) {
+        nextFrameAt = now + frameIntervalMs;
+      }
+      const delay = Math.max(1, Math.round(nextFrameAt - performance.now()));
+      window.setTimeout(runHeadlessPacer, delay);
+    };
+    window.setTimeout(runHeadlessPacer, Math.round(frameIntervalMs));
+  } else if (isBroadcastMode) {
+    // Non-capture OBS Browser Source watchdog (16ms cadence instead of 32ms!)
     window.setInterval(() => {
       const now = performance.now();
-      if (now - lastTickLoopWallMs >= 32) {
+      if (now - lastTickLoopWallMs >= 16) {
         tickAndRender(now);
       }
     }, 16);
@@ -3927,8 +4248,8 @@ function initApp() {
     getAudioStream: () => (typeof audio.getMediaStream === 'function' ? audio.getMediaStream() : null),
   };
 
-  // --- PWA Service Worker Registration ---
-  if ('serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
+  // --- PWA Service Worker Registration (skipped in Broadcast/Capture mode to prevent stale cache) ---
+  if (!isBroadcastMode && !isCaptureMode && 'serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
     footerPwaState.textContent = 'Caching Offline…';
     const registerSw = () => {
       navigator.serviceWorker

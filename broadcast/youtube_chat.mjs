@@ -332,7 +332,9 @@ export function createYouTubeChatBridge({
   onError,
   onLog,
 } = {}) {
-  const secrets = [clientSecret, refreshToken].filter(Boolean);
+  const baseSecrets = [clientSecret, refreshToken].filter(Boolean);
+  let recentTokens = [];
+  const getSecrets = () => [...baseSecrets, ...recentTokens];
   let accessToken = '';
   let tokenExpiresAt = 0;
   let activeLiveChatId = initialLiveChatId || '';
@@ -348,12 +350,12 @@ export function createYouTubeChatBridge({
 
   const log = (msg) => {
     if (typeof onLog === 'function') {
-      onLog(redactText(String(msg), secrets));
+      onLog(redactText(String(msg), getSecrets()));
     }
   };
 
   const reportError = (err) => {
-    const safeMsg = redactText(err?.message || String(err), secrets);
+    const safeMsg = redactText(err?.message || String(err), getSecrets());
     if (typeof onError === 'function') {
       onError(new Error(safeMsg));
     } else {
@@ -404,7 +406,8 @@ export function createYouTubeChatBridge({
     }
 
     accessToken = data.access_token;
-    secrets.push(accessToken);
+    recentTokens.push(accessToken);
+    if (recentTokens.length > 2) recentTokens = recentTokens.slice(-2);
     const expiresSec = Number(data.expires_in) || 3500;
     tokenExpiresAt = Date.now() + expiresSec * 1000;
     return accessToken;
@@ -442,7 +445,7 @@ export function createYouTubeChatBridge({
 
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      const safeBody = redactText(text.slice(0, 600), secrets);
+      const safeBody = redactText(text.slice(0, 600), getSecrets());
       const err = new Error(`YouTube API ${endpoint} HTTP ${res.status}: ${safeBody.slice(0, 240)}`);
       err.status = res.status;
       err.rawBody = safeBody;

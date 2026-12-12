@@ -1804,4 +1804,122 @@ describe('V2 Broadcast Studio Unit Tests (YouTube Chat, Twitch IRC, Vote Aggrega
     assert.ok(errors[0].includes(enableUrl), 'error message must surface exact GCP enable URL');
     assert.ok(!errors[0].includes('mock_access_token_xyz'), 'INV-SEC: access_token must never leak');
   });
+
+  it('counter-audit P0-7: AI Pilot targets active boss shield pylons (no py variable-shadowing NaN bug)', async () => {
+    const sim = createSimulation({ seed: 20260404, difficulty: 'standard', mode: 'arcade' });
+    sim.wave = 3;
+    sim.enemies.length = 0;
+    sim.bullets.length = 0;
+    const { createBoss } = await import(new URL('../src/engine/boss.js', import.meta.url).href);
+    sim.boss = createBoss(sim, 3);
+    assert.ok(sim.boss && Array.isArray(sim.boss.pylons) && sim.boss.pylons.length > 0, 'Wave 3 boss must have shield pylons');
+
+    const pilot = createAIPilot({ posture: 'BOSS_BURST', personality: 'TRYHARD' });
+    const aiFrame = computeAIInput(sim, pilot);
+    assert.equal(
+      aiFrame.telemetry.targetKind,
+      'boss_pylon',
+      `AI must lock onto boss_pylon first (got ${aiFrame.telemetry.targetKind})`,
+    );
+    assert.ok(
+      Number.isFinite(aiFrame.aimAngle) &&
+        Number.isFinite(aiFrame.telemetry.targetX) &&
+        Number.isFinite(aiFrame.telemetry.targetY),
+      'aim angle and pylon target coordinates must never be NaN',
+    );
+  });
+
+  it('counter-audit P0-1/P0-3/P1-5: 4K60 dual pipeline streams bit-exact H.264 copy to YouTube + 1080p60 6000k CBR scale_vt to Twitch with FIFO recovery', async () => {
+    const { buildFfmpegArgs, redactFfmpegArgs } = await import(ffmpegPipelineUrl.href);
+    const ytKey = 'yt-4k-secret-key-9999';
+    const twKey = 'live_tw_1080p60_secret_8888';
+
+    const args = buildFfmpegArgs({
+      target: 'dual',
+      youtubeKey: ytKey,
+      twitchKey: twKey,
+      resolution: '3840x2160',
+      twitchResolution: '1920x1080',
+      twitchBitrate: '6000k',
+      fps: 60,
+      inputCodec: 'h264',
+      platform: 'darwin',
+    });
+
+    assert.ok(args.includes('-progress') && args.includes('pipe:1'), 'must emit -progress pipe:1 for real-time /health telemetry');
+    assert.ok(args.includes('-hwaccel') && args.includes('videotoolbox'), 'must enable hardware VideoToolbox decode');
+    assert.ok(args.includes('copy'), 'YouTube 4K60 branch must stream-copy H.264 with zero generational loss');
+    assert.ok(args.includes('scale_vt=1920:1080'), 'Twitch branch must GPU-downscale to 1080p via scale_vt');
+    assert.ok(args.includes('h264_videotoolbox'), 'Twitch branch must encode via hardware h264_videotoolbox');
+    assert.ok(args.includes('-constant_bit_rate') && args.includes('6000k'), 'Twitch branch must enforce 6000k CBR cap');
+    assert.ok(args.includes('fifo') && args.includes('flvflags=no_duration_filesize'), 'both outputs must isolate via FIFO muxer with auto-recovery');
+    assert.ok(!args.includes('tee'), '4K dual mode must NOT use single-bitrate -f tee (would break Twitch 6000k cap)');
+
+    const redacted = redactFfmpegArgs(args, [ytKey, twKey]).join(' ');
+    assert.ok(!redacted.includes(ytKey) && !redacted.includes(twKey), 'INV-SEC: stream keys must be redacted');
+    assert.ok(redacted.includes('rtmp://a.rtmp.youtube.com/live2/<REDACTED>'));
+    assert.ok(redacted.includes('rtmp://live.twitch.tv/app/<REDACTED>'));
+  });
+
+  it('counter-audit P0-4: zero-copy chunk-queue WS decoder handles split 128 KiB masked 4K media frames bit-for-bit', async () => {
+    const { createWsFrameDecoder } = await import(new URL('../broadcast/stream_server.mjs', import.meta.url).href);
+    const payload = Buffer.alloc(131072);
+    for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 31 + 17) & 0xff;
+    const mask = Buffer.from([0x37, 0xfa, 0x21, 0x3d]);
+
+    // Build masked binary frame with 64-bit extended length (127)
+    const header = Buffer.alloc(14);
+    header[0] = 0x82; // FIN + binary
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(payload.length), 2);
+    mask.copy(header, 10);
+
+    const maskedPayload = Buffer.allocUnsafe(payload.length);
+    for (let i = 0; i < payload.length; i += 1) {
+      maskedPayload[i] = payload[i] ^ mask[i & 3];
+    }
+    const wire = Buffer.concat([header, maskedPayload]);
+
+    const received = [];
+    const decoder = createWsFrameDecoder({
+      onMessage: (op, data) => received.push({ op, data }),
+      onError: (err) => {
+        throw err;
+      },
+    });
+
+    // Feed in jagged TCP chunks (e.g. 7 bytes, 1021 bytes, 4099 bytes...)
+    let pos = 0;
+    const stepSizes = [7, 13, 1021, 4099, 16381, 32771];
+    let stepIdx = 0;
+    while (pos < wire.length) {
+      const sz = stepSizes[stepIdx % stepSizes.length];
+      stepIdx += 1;
+      decoder.push(wire.subarray(pos, Math.min(wire.length, pos + sz)));
+      pos += sz;
+    }
+
+    assert.equal(received.length, 1);
+    assert.equal(received[0].op, 0x2);
+    assert.ok(received[0].data.equals(payload), 'decoded 128 KiB 4K frame must match original bytes bit-for-bit');
+  });
+
+  it('counter-audit P0-6: renderer scales offscreen sprite/backdrop cache to 3x for native 4K UHD canvas', async () => {
+    const { createRenderer, resizeRenderer } = await import(new URL('../src/render/renderer.js', import.meta.url).href);
+    const mockCanvas = {
+      width: 1280,
+      height: 720,
+      clientWidth: 1280,
+      clientHeight: 720,
+      getContext: () => null,
+    };
+    const r = createRenderer(mockCanvas, { desynchronized: false });
+    assert.equal(r.sprites.scale, 1);
+
+    resizeRenderer(r, 1920, 1080, 1);
+    assert.equal(r.sprites.scale, 2, '1080p viewport must select 2x offscreen cache');
+
+    resizeRenderer(r, 2880, 1620, 1);
+    assert.equal(r.sprites.scale, 3, '4K UHD arena viewport (2880x1620) must select 3x native 4K offscreen cache');
+  });
 });

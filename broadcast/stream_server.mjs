@@ -90,78 +90,161 @@ export function encodeWsFrame(opcode, data = Buffer.alloc(0)) {
 }
 
 export function createWsFrameDecoder({
-  maxPayloadBytes = 16 * 1024 * 1024,
+  maxPayloadBytes = 24 * 1024 * 1024,
   onMessage,
   onPing,
   onPong,
   onClose,
   onError,
 } = {}) {
-  let buf = Buffer.alloc(0);
+  // Chunk-queue + offset avoids O(N^2) Buffer.concat copying on large 4K60 WebM/H.264 frames
+  let queue = [];
+  let queueOffset = 0;
+  let bufferedBytes = 0;
   let fragOpcode = null;
   let fragChunks = [];
   let fragTotalLen = 0;
 
   function fail(message, closeCode = 1002) {
+    queue = [];
+    queueOffset = 0;
+    bufferedBytes = 0;
     if (typeof onError === 'function') {
       onError(new Error(message), closeCode);
     }
   }
 
+  function peekByte(relIdx) {
+    let idx = queueOffset + relIdx;
+    for (let i = 0; i < queue.length; i += 1) {
+      const c = queue[i];
+      if (idx < c.length) return c[idx];
+      idx -= c.length;
+    }
+    return 0;
+  }
+
+  function readSlice(byteLen) {
+    if (byteLen === 0) return Buffer.alloc(0);
+    if (queue.length > 0 && queue[0].length - queueOffset >= byteLen) {
+      const out = Buffer.allocUnsafe(byteLen);
+      queue[0].copy(out, 0, queueOffset, queueOffset + byteLen);
+      queueOffset += byteLen;
+      bufferedBytes -= byteLen;
+      if (queueOffset >= queue[0].length) {
+        queue.shift();
+        queueOffset = 0;
+      }
+      return out;
+    }
+    const out = Buffer.allocUnsafe(byteLen);
+    let written = 0;
+    while (written < byteLen && queue.length > 0) {
+      const head = queue[0];
+      const avail = head.length - queueOffset;
+      const take = Math.min(avail, byteLen - written);
+      head.copy(out, written, queueOffset, queueOffset + take);
+      written += take;
+      queueOffset += take;
+      bufferedBytes -= take;
+      if (queueOffset >= head.length) {
+        queue.shift();
+        queueOffset = 0;
+      }
+    }
+    return out;
+  }
+
+  function skipBytes(byteLen) {
+    let rem = byteLen;
+    while (rem > 0 && queue.length > 0) {
+      const head = queue[0];
+      const avail = head.length - queueOffset;
+      if (rem >= avail) {
+        rem -= avail;
+        bufferedBytes -= avail;
+        queue.shift();
+        queueOffset = 0;
+      } else {
+        queueOffset += rem;
+        bufferedBytes -= rem;
+        rem = 0;
+      }
+    }
+  }
+
+  function unmaskFast(payload, m0, m1, m2, m3) {
+    const len = payload.length;
+    const mask32 = (m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)) >>> 0;
+    let i = 0;
+    const alignedEnd = len & ~3;
+    for (; i < alignedEnd; i += 4) {
+      payload.writeUInt32LE((payload.readUInt32LE(i) ^ mask32) >>> 0, i);
+    }
+    for (; i < len; i += 1) {
+      const r = i & 3;
+      payload[i] ^= r === 0 ? m0 : r === 1 ? m1 : r === 2 ? m2 : m3;
+    }
+  }
+
   function push(chunk) {
     if (!chunk || chunk.length === 0) return;
-    buf = buf.length === 0 ? Buffer.from(chunk) : Buffer.concat([buf, chunk]);
+    const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    queue.push(bufChunk);
+    bufferedBytes += bufChunk.length;
 
-    while (buf.length >= 2) {
-      const b0 = buf[0];
-      const b1 = buf[1];
+    while (bufferedBytes >= 2) {
+      const b0 = peekByte(0);
+      const b1 = peekByte(1);
       const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
       let payloadLen = b1 & 0x7f;
-      let offset = 2;
+      let headerLen = 2;
 
       if (payloadLen === 126) {
-        if (buf.length < 4) return;
-        payloadLen = buf.readUInt16BE(2);
-        offset = 4;
+        if (bufferedBytes < 4) return;
+        payloadLen = (peekByte(2) << 8) | peekByte(3);
+        headerLen = 4;
       } else if (payloadLen === 127) {
-        if (buf.length < 10) return;
-        const bigLen = buf.readBigUInt64BE(2);
+        if (bufferedBytes < 10) return;
+        let bigLen = 0n;
+        for (let k = 2; k < 10; k += 1) {
+          bigLen = (bigLen << 8n) | BigInt(peekByte(k));
+        }
         if (bigLen > BigInt(maxPayloadBytes)) {
-          buf = Buffer.alloc(0);
           fail(`WebSocket frame exceeds maxPayloadBytes (${maxPayloadBytes})`, 1009);
           return;
         }
         payloadLen = Number(bigLen);
-        offset = 10;
+        headerLen = 10;
       }
 
       if (payloadLen > maxPayloadBytes) {
-        buf = Buffer.alloc(0);
         fail(`WebSocket frame exceeds maxPayloadBytes (${maxPayloadBytes})`, 1009);
         return;
       }
 
       const maskBytes = masked ? 4 : 0;
-      const frameEnd = offset + maskBytes + payloadLen;
-      if (buf.length < frameEnd) return;
+      const frameEnd = headerLen + maskBytes + payloadLen;
+      if (bufferedBytes < frameEnd) return;
 
-      const payload = Buffer.allocUnsafe(payloadLen);
-      buf.copy(payload, 0, offset + maskBytes, frameEnd);
-
+      skipBytes(headerLen);
+      let m0 = 0;
+      let m1 = 0;
+      let m2 = 0;
+      let m3 = 0;
       if (masked) {
-        const m0 = buf[offset];
-        const m1 = buf[offset + 1];
-        const m2 = buf[offset + 2];
-        const m3 = buf[offset + 3];
-        for (let i = 0; i < payloadLen; i += 1) {
-          const r = i & 3;
-          payload[i] ^= r === 0 ? m0 : r === 1 ? m1 : r === 2 ? m2 : m3;
-        }
+        const maskBuf = readSlice(4);
+        m0 = maskBuf[0];
+        m1 = maskBuf[1];
+        m2 = maskBuf[2];
+        m3 = maskBuf[3];
       }
-
-      buf = frameEnd === buf.length ? Buffer.alloc(0) : Buffer.from(buf.subarray(frameEnd));
+      const payload = readSlice(payloadLen);
+      if (masked && payloadLen > 0) {
+        unmaskFast(payload, m0, m1, m2, m3);
+      }
 
       // Control frames (Close 0x8, Ping 0x9, Pong 0xA)
       if (opcode === 0x8) {
@@ -295,6 +378,15 @@ function attachWebSocketClient(socket, head, { maxPayloadBytes, onMessage, onClo
 // CLI Argument Parser
 // ============================================================================
 
+function normalizeResolutionArg(raw) {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (clean === '4k' || clean === 'uhd' || clean === '2160p') return '3840x2160';
+  if (clean === '1440p' || clean === '2k' || clean === 'qhd') return '2560x1440';
+  if (clean === '1080p' || clean === 'fhd') return '1920x1080';
+  if (clean === '720p' || clean === 'hd') return '1280x720';
+  return String(raw || '1280x720').trim();
+}
+
 export function parseCliArgs(argv) {
   const opts = {
     target: 'local',
@@ -303,16 +395,18 @@ export function parseCliArgs(argv) {
     brain: null,
     model: null,
     resolution: '1280x720',
+    twitchResolution: '1920x1080',
+    twitchBitrate: '6000k',
     fps: 60,
     bitrate: null,
-    audioBitrate: '128k',
+    audioBitrate: '160k',
     port: 8795,
     url: null,
     noChrome: false,
     headed: false,
     noChat: false,
     silentAudio: false,
-    encoder: 'libx264',
+    encoder: process.platform === 'darwin' ? 'h264_videotoolbox' : 'libx264',
     help: false,
   };
 
@@ -342,7 +436,13 @@ export function parseCliArgs(argv) {
       opts.model = next();
       i += 1;
     } else if (arg === '--resolution' && next()) {
-      opts.resolution = next();
+      opts.resolution = normalizeResolutionArg(next());
+      i += 1;
+    } else if (arg === '--twitch-resolution' && next()) {
+      opts.twitchResolution = normalizeResolutionArg(next());
+      i += 1;
+    } else if (arg === '--twitch-bitrate' && next()) {
+      opts.twitchBitrate = next();
       i += 1;
     } else if (arg === '--fps' && next()) {
       opts.fps = Number(next());
@@ -461,7 +561,9 @@ export async function startBroadcastStudio(options = {}) {
 
   const target = options.target || 'local';
   const brainMode = options.brain || env.AETHER_BRAIN_MODE || 'heuristic';
-  const resolution = options.resolution || '1280x720';
+  const resolution = normalizeResolutionArg(options.resolution || '1280x720');
+  const twitchResolution = normalizeResolutionArg(options.twitchResolution || '1920x1080');
+  const twitchBitrate = options.twitchBitrate || '6000k';
   const fps = Number(options.fps) || 60;
   const [winWidth, winHeight] = resolution.split('x').map((n) => Number(n) || 720);
   const serveDir = fs.existsSync(path.join(ROOT_DIR, 'dist', 'index.html'))
@@ -494,12 +596,28 @@ export async function startBroadcastStudio(options = {}) {
   const controlClients = new Set();
   const mediaClients = new Set();
   let ffmpegPipeline = null;
+  let ffmpegRestarts = 0;
   let chromeProc = null;
+  let chromeAlive = false;
+  let chromeRestarts = 0;
   let chromeProfileDir = '';
   let durationTimer = null;
+  let watchdogTimer = null;
   let shuttingDown = false;
   let mediaBytesReceived = 0;
   let mediaChunksReceived = 0;
+  let lastMediaChunkAt = 0;
+  let negotiatedMedia = {
+    codec: 'auto',
+    mimeType: '',
+    width: winWidth,
+    height: winHeight,
+    fps,
+    videoBitsPerSecond: 0,
+  };
+  let lastSnapshot = null;
+  let lastSnapshotAt = 0;
+  let runsCompleted = 0;
   let deciding = false;
   let lastDecisionAt = 0;
   let lastChoiceSignature = '';
@@ -526,28 +644,44 @@ export async function startBroadcastStudio(options = {}) {
   }
 
   function ensureFfmpegStarted() {
-    if (ffmpegPipeline || options.noChrome) return ffmpegPipeline;
+    if (options.noChrome || shuttingDown) return null;
+    if (ffmpegPipeline && !ffmpegPipeline.getStats().closed) return ffmpegPipeline;
+    const detectedCodec = negotiatedMedia.codec || 'auto';
     ffmpegPipeline = spawnFfmpegPipeline({
       target,
       outFile: options.out,
       youtubeKey: env.YOUTUBE_STREAM_KEY || '',
       twitchKey: env.TWITCH_STREAM_KEY || '',
+      youtubeRtmpBase: env.YOUTUBE_RTMP_URL || undefined,
       resolution,
+      twitchResolution,
+      twitchBitrate,
       fps,
       bitrate: options.bitrate || undefined,
-      audioBitrate: options.audioBitrate || '128k',
+      audioBitrate: options.audioBitrate || '160k',
       inputFormat: 'webm',
+      inputCodec: detectedCodec,
       fallbackSilentAudio: Boolean(options.silentAudio),
-      encoder: options.encoder || 'libx264',
+      encoder: options.encoder || (process.platform === 'darwin' ? 'h264_videotoolbox' : 'libx264'),
       ffmpegPath: env.FFMPEG_PATH || undefined,
       onLog: (line) => log(`[ffmpeg] ${line}`),
+      onExit: ({ code, signal }) => {
+        if (shuttingDown) return;
+        log(`[watchdog] FFmpeg exited unexpectedly (code=${code}, signal=${signal}); requesting fresh capture header & restart...`);
+        ffmpegPipeline = null;
+        ffmpegRestarts += 1;
+        broadcastControl({ type: 'restart_capture', reason: 'ffmpeg_restarted' });
+      },
     });
-    log(`[ffmpeg] Pipeline started (${target}): ${ffmpegPipeline.binary} ${ffmpegPipeline.args.join(' ')}`);
+    log(`[ffmpeg] Pipeline started (${target}, inputCodec=${detectedCodec}, res=${resolution}): ${ffmpegPipeline.binary} ${ffmpegPipeline.args.join(' ')}`);
     return ffmpegPipeline;
   }
 
-  async function processSnapshot(snapshot) {
-    if (!snapshot || typeof snapshot !== 'object' || deciding || shuttingDown) return;
+  async function processSnapshot(snapshot, { forceVoteReeval = false } = {}) {
+    if (!snapshot || typeof snapshot !== 'object' || shuttingDown) return;
+    lastSnapshot = snapshot;
+    lastSnapshotAt = Date.now();
+    if (deciding) return;
 
     const status = String(snapshot.status || 'playing');
     const isChoiceModal = status === 'upgrade_draft' || status === 'anomaly_event';
@@ -567,13 +701,13 @@ export async function startBroadcastStudio(options = {}) {
     const now = Date.now();
 
     if (isChoiceModal) {
-      if (choiceSignature && choiceSignature === lastChoiceSignature) {
-        return; // Already decided for this exact draft/anomaly offer
+      if (!forceVoteReeval && choiceSignature && choiceSignature === lastChoiceSignature) {
+        return;
       }
     } else {
       lastChoiceSignature = '';
-      if (!bossChanged && now - lastDecisionAt < 5000) {
-        return; // Throttle periodic combat commentary/posture updates
+      if (!forceVoteReeval && !bossChanged && now - lastDecisionAt < 5000) {
+        return;
       }
     }
 
@@ -597,16 +731,6 @@ export async function startBroadcastStudio(options = {}) {
         reason: decision.reason,
         votes: voteSummary,
       });
-
-      if (decision.action) {
-        voteAggregator.resetDraftVotes();
-        const cleared = voteAggregator.getSummary();
-        broadcastControl({
-          type: 'chat',
-          votes: cleared.counts,
-          voteSummary: cleared,
-        });
-      }
 
       if (decision.chatReply) {
         relayChatReply(decision.chatReply);
@@ -640,11 +764,25 @@ export async function startBroadcastStudio(options = {}) {
       votes: votes.counts,
       voteSummary: votes,
     });
+    broadcastControl({
+      type: 'votes',
+      votes: votes.counts,
+      voteSummary: votes,
+    });
 
     if (command) {
       if (command.kind === 'posture') {
-        // Trigger immediate posture check on next snapshot
         lastDecisionAt = 0;
+        if (lastSnapshot) {
+          void processSnapshot(lastSnapshot, { forceVoteReeval: true });
+        }
+      } else if (
+        (command.kind === 'pick' || command.kind === 'reroll' || command.kind === 'banish') &&
+        lastSnapshot &&
+        (lastSnapshot.status === 'upgrade_draft' || lastSnapshot.status === 'anomaly_event')
+      ) {
+        lastChoiceSignature = '';
+        void processSnapshot(lastSnapshot, { forceVoteReeval: true });
       }
     }
   }
@@ -667,22 +805,95 @@ export async function startBroadcastStudio(options = {}) {
     }
 
     if (reqUrl.pathname === '/health') {
+      const uptimeSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      const ffStats = ffmpegPipeline ? ffmpegPipeline.getStats() : null;
+      const lastChunkAgeMs = lastMediaChunkAt > 0 ? Date.now() - lastMediaChunkAt : null;
+      const lastSnapshotAgeMs = lastSnapshotAt > 0 ? Date.now() - lastSnapshotAt : null;
+      const alerts = [];
+
+      if (!options.noChrome && !chromeAlive && uptimeSec > 5) {
+        alerts.push('chrome_not_running');
+      }
+      if (!options.noChrome && lastChunkAgeMs !== null && lastChunkAgeMs > 10000) {
+        alerts.push(`media_stalled_${Math.round(lastChunkAgeMs / 1000)}s`);
+      }
+      if (!options.noChrome && ffStats && ffStats.closed) {
+        alerts.push(`ffmpeg_closed_code_${ffStats.exitCode}`);
+      }
+      if (ffStats?.progress?.speed !== null && ffStats?.progress?.speed < 0.9) {
+        alerts.push(`ffmpeg_slow_${ffStats.progress.speed}x`);
+      }
+      if (youtubeChat?.getStatus?.().apiDisabled) {
+        alerts.push('youtube_data_api_v3_disabled');
+      }
+      if (twitchChat?.getStatus?.().readOnly) {
+        alerts.push('twitch_chat_read_only_mode');
+      }
+
+      const healthy = options.noChrome
+        ? !shuttingDown
+        : !shuttingDown &&
+          (uptimeSec < 12 ||
+            (chromeAlive &&
+              mediaClients.size > 0 &&
+              Boolean(ffStats && !ffStats.closed) &&
+              (lastChunkAgeMs === null || lastChunkAgeMs < 15000)));
+
       const health = {
-        ok: true,
+        ok: healthy,
         target,
+        resolution,
+        twitchResolution: target === 'dual' && winHeight > 1080 ? twitchResolution : resolution,
         brain: brainMode,
         serveDir: path.relative(ROOT_DIR, serveDir) || '.',
-        uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+        uptimeSec,
         controlClients: controlClients.size,
         mediaClients: mediaClients.size,
         mediaBytesReceived,
         mediaChunksReceived,
-        ffmpeg: ffmpegPipeline ? ffmpegPipeline.getStats() : null,
+        media: {
+          ...negotiatedMedia,
+          avgMbps: Number(((mediaBytesReceived * 8) / uptimeSec / 1e6).toFixed(2)),
+          lastChunkAgeMs,
+        },
+        game: lastSnapshot
+          ? {
+              status: lastSnapshot.status,
+              wave: lastSnapshot.wave,
+              loopCount: lastSnapshot.loopCount,
+              biome: lastSnapshot.biome?.name || null,
+              score: lastSnapshot.score,
+              kills: lastSnapshot.kills,
+              hp: lastSnapshot.player?.hp,
+              maxHp: lastSnapshot.player?.maxHp,
+              aegisShield: lastSnapshot.player?.aegisShield,
+              combo: lastSnapshot.player?.combo,
+              rerolls: lastSnapshot.player?.rerolls,
+              banishes: lastSnapshot.player?.banishes,
+              posture: lastSnapshot.ai?.posture || null,
+              runNumber: lastSnapshot.runNumber,
+              runsCompleted,
+              bestWave: lastSnapshot.bestWave,
+              bestScore: lastSnapshot.bestScore,
+              browserFps: lastSnapshot.perf?.fps ?? null,
+              simMs: lastSnapshot.perf?.simMs ?? null,
+              renderMs: lastSnapshot.perf?.renderMs ?? null,
+              tick: lastSnapshot.tick,
+              lastSnapshotAgeMs,
+            }
+          : null,
+        watchdogs: {
+          chromeAlive,
+          chromeRestarts,
+          ffmpegRestarts,
+        },
+        ffmpeg: ffStats,
         youtubeChat: youtubeChat ? youtubeChat.getStatus() : { running: false },
         twitchChat: twitchChat ? twitchChat.getStatus() : { running: false },
         votes: voteAggregator.getSummary(),
+        alerts,
       };
-      res.writeHead(200, {
+      res.writeHead(healthy ? 200 : 503, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
       });
@@ -822,6 +1033,7 @@ export async function startBroadcastStudio(options = {}) {
           if (opcode === 0x2 && payload.length > 0) {
             mediaBytesReceived += payload.length;
             mediaChunksReceived += 1;
+            lastMediaChunkAt = Date.now();
             const pipe = ensureFfmpegStarted();
             pipe?.writeChunk(payload);
           } else if (opcode === 0x1) {
@@ -832,6 +1044,7 @@ export async function startBroadcastStudio(options = {}) {
                 const bin = Buffer.from(parsed.data, 'base64');
                 mediaBytesReceived += bin.length;
                 mediaChunksReceived += 1;
+                lastMediaChunkAt = Date.now();
                 const pipe = ensureFfmpegStarted();
                 pipe?.writeChunk(bin);
               }
@@ -846,10 +1059,7 @@ export async function startBroadcastStudio(options = {}) {
         },
       });
       mediaClients.add(client);
-      log('[ws:/media] MediaRecorder WebM stream connected.');
-      if (!options.noChrome) {
-        ensureFfmpegStarted();
-      }
+      log('[ws:/media] MediaRecorder stream connected (awaiting first chunk / media_init codec).');
       return;
     }
 
@@ -872,6 +1082,20 @@ export async function startBroadcastStudio(options = {}) {
         }
 
         if (msg.type === 'hello' || msg.type === 'ready' || msg.type === 'init') {
+          if (msg.codec) {
+            negotiatedMedia = {
+              codec: String(msg.codec).toLowerCase(),
+              mimeType: String(msg.mimeType || ''),
+              width: Number(msg.resolution?.w) || Number(msg.width) || winWidth,
+              height: Number(msg.resolution?.h) || Number(msg.height) || winHeight,
+              fps: Number(msg.fps) || fps,
+              videoBitsPerSecond: Number(msg.videoBitsPerSecond) || 0,
+            };
+            log(
+              `[ws:/control] Handshake capture codec=${negotiatedMedia.codec} ` +
+              `(${negotiatedMedia.width}×${negotiatedMedia.height}@${negotiatedMedia.fps}fps, ${negotiatedMedia.mimeType || 'default'})`,
+            );
+          }
           client.sendJson({
             type: 'studio_ready',
             target,
@@ -879,6 +1103,22 @@ export async function startBroadcastStudio(options = {}) {
             votes: voteAggregator.getSummary(),
             mediaUrl: options.noChrome ? null : `ws://127.0.0.1:${actualPort}/media`,
           });
+          return;
+        }
+
+        if (msg.type === 'media_init') {
+          negotiatedMedia = {
+            codec: String(msg.codec || 'auto').toLowerCase(),
+            mimeType: String(msg.mimeType || ''),
+            width: Number(msg.width) || winWidth,
+            height: Number(msg.height) || winHeight,
+            fps: Number(msg.fps) || fps,
+            videoBitsPerSecond: Number(msg.videoBitsPerSecond) || 0,
+          };
+          log(
+            `[ws:/control] Negotiated capture: ${negotiatedMedia.width}×${negotiatedMedia.height}@${negotiatedMedia.fps}fps ` +
+            `codec=${negotiatedMedia.codec} (${negotiatedMedia.mimeType || 'default'})`,
+          );
           return;
         }
 
@@ -893,6 +1133,9 @@ export async function startBroadcastStudio(options = {}) {
         }
 
         if (msg.type === 'event') {
+          if (msg.eventType === 'game_over') {
+            runsCompleted += 1;
+          }
           if (msg.eventType === 'run_start' || msg.eventType === 'game_over') {
             lastChoiceSignature = '';
             lastBossName = '';
@@ -905,6 +1148,7 @@ export async function startBroadcastStudio(options = {}) {
           lastChoiceSignature = '';
           const cleared = voteAggregator.getSummary();
           broadcastControl({ type: 'chat', votes: cleared.counts, voteSummary: cleared });
+          broadcastControl({ type: 'votes', votes: cleared.counts, voteSummary: cleared });
           return;
         }
 
@@ -914,6 +1158,7 @@ export async function startBroadcastStudio(options = {}) {
           'state',
           'telemetry',
           'broadcast_snapshot',
+          'draft_request',
           'draft_prompt',
           'upgrade_draft',
           'anomaly_prompt',
@@ -980,38 +1225,41 @@ export async function startBroadcastStudio(options = {}) {
       log('[youtube-chat] Idle (YOUTUBE_CLIENT_ID/SECRET/REFRESH_TOKEN not configured).');
     }
 
-    if (env.TWITCH_BOT_USERNAME && env.TWITCH_OAUTH_TOKEN && env.TWITCH_CHANNEL) {
+    if (env.TWITCH_CHANNEL) {
       twitchChat = createTwitchChatBridge({
-        username: env.TWITCH_BOT_USERNAME,
-        oauthToken: env.TWITCH_OAUTH_TOKEN,
+        username: env.TWITCH_BOT_USERNAME || '',
+        oauthToken: env.TWITCH_OAUTH_TOKEN || '',
         channel: env.TWITCH_CHANNEL,
         onMessage: handleIncomingChatMessage,
         onLog: log,
       });
       twitchChat.start();
     } else {
-      log('[twitch-chat] Idle (TWITCH_BOT_USERNAME/OAUTH_TOKEN/CHANNEL not configured).');
+      log('[twitch-chat] Idle (TWITCH_CHANNEL not configured).');
     }
   }
 
   // Launch headless/headed Google Chrome unless --no-chrome (OBS Browser Source mode)
-  if (options.noChrome) {
-    log('[obs-mode] --no-chrome active. Point OBS Browser Source to:');
-    log(`  ${studioUrl}`);
-  } else {
+  function spawnChromeStudio() {
+    if (options.noChrome || shuttingDown) return;
     const chromePath = env.CHROME_PATH || DEFAULT_CHROME_PATH;
     if (!fs.existsSync(chromePath)) {
       throw new Error(`Google Chrome binary not found at "${chromePath}". Set CHROME_PATH or use --no-chrome.`);
     }
 
-    chromeProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-rift-chrome-'));
+    if (!chromeProfileDir) {
+      chromeProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-rift-chrome-'));
+    }
+    const isDarwin = process.platform === 'darwin';
     const chromeArgs = [
       ...(options.headed ? [] : ['--headless=new']),
       '--mute-audio',
       '--autoplay-policy=no-user-gesture-required',
-      `--window-size=${winWidth},${winHeight}`,
-      '--use-gl=angle',
-      '--enable-unsafe-swiftshader',
+      '--force-device-scale-factor=1',
+      `--window-size=${winWidth},${winHeight + 100}`,
+      ...(isDarwin
+        ? ['--enable-gpu', '--use-gl=angle', '--use-angle=metal', '--ignore-gpu-blocklist']
+        : ['--use-gl=angle', '--enable-unsafe-swiftshader']),
       '--disable-background-timer-throttling',
       '--disable-renderer-backgrounding',
       '--disable-backgrounding-occluded-windows',
@@ -1021,10 +1269,11 @@ export async function startBroadcastStudio(options = {}) {
       studioUrl,
     ];
 
-    log(`[chrome] Launching ${options.headed ? 'headed' : 'headless'} studio -> ${studioUrl}`);
+    log(`[chrome] Launching ${options.headed ? 'headed' : 'headless'} studio (${isDarwin ? 'Metal GPU' : 'ANGLE'}) -> ${studioUrl}`);
     chromeProc = spawn(chromePath, chromeArgs, {
       stdio: ['ignore', 'ignore', 'pipe'],
     });
+    chromeAlive = true;
 
     chromeProc.stderr.on('data', (chunk) => {
       const text = chunk.toString('utf8');
@@ -1035,17 +1284,59 @@ export async function startBroadcastStudio(options = {}) {
       }
     });
 
-    chromeProc.on('exit', (code, signal) => {
+    const spawnedProc = chromeProc;
+    spawnedProc.on('exit', (code, signal) => {
+      if (chromeProc === spawnedProc) {
+        chromeAlive = false;
+        chromeProc = null;
+      }
       if (!shuttingDown) {
-        log(`[chrome] Exited unexpectedly (code=${code}, signal=${signal}).`);
+        chromeRestarts += 1;
+        log(`[watchdog] Chrome exited unexpectedly (code=${code}, signal=${signal}); respawning in 3s...`);
+        const t = setTimeout(() => {
+          if (!shuttingDown) {
+            try {
+              spawnChromeStudio();
+            } catch (err) {
+              log(`[watchdog] Chrome respawn failed: ${err?.message || String(err)}`);
+            }
+          }
+        }, 3000);
+        t.unref?.();
       }
     });
+  }
+
+  if (options.noChrome) {
+    log('[obs-mode] --no-chrome active. Point OBS Browser Source to:');
+    log(`  ${studioUrl}`);
+  } else {
+    spawnChromeStudio();
+    // Stalled-media watchdog: if Chrome freezes and sends 0 chunks for 25s after starting, cycle cleanly
+    watchdogTimer = setInterval(() => {
+      if (shuttingDown || !chromeAlive) return;
+      if (lastMediaChunkAt > 0 && Date.now() - lastMediaChunkAt > 25000) {
+        log('[watchdog] Media stream stalled > 25s; cycling capture & Chrome...');
+        lastMediaChunkAt = Date.now();
+        try {
+          chromeProc?.kill('SIGTERM');
+        } catch {
+          // Ignore
+        }
+      }
+    }, 5000);
+    watchdogTimer.unref?.();
   }
 
   async function shutdown(reason = 'shutdown') {
     if (shuttingDown) return;
     shuttingDown = true;
     log(`Shutting down Broadcast Studio (${reason})...`);
+
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
 
     if (durationTimer) {
       clearTimeout(durationTimer);

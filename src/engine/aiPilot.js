@@ -286,21 +286,21 @@ function selectPrimaryTarget(sim, px, py) {
     const pylonRotSpeed = boss.phase === 1 ? 1.15 : boss.phase === 2 ? 1.75 : 2.35;
     if (pylons) {
       for (let i = 0; i < pylons.length; i += 1) {
-        const py = pylons[i];
-        if (!py || !py.alive || py.dead || py.hp <= 0) continue;
-        const dx = py.x - px;
-        const dy = py.y - py;
+        const pylon = pylons[i];
+        if (!pylon || !pylon.alive || pylon.dead || pylon.hp <= 0) continue;
+        const dx = pylon.x - px;
+        const dy = pylon.y - py;
         const dist = Math.sqrt(dx * dx + dy * dy);
-        const hpFrac = py.maxHp > 0 ? clamp(py.hp / py.maxHp, 0, 1) : 1;
+        const hpFrac = pylon.maxHp > 0 ? clamp(pylon.hp / pylon.maxHp, 0, 1) : 1;
         const score = TARGET_PRIORITY.boss_pylon - dist * 0.1 + (1 - hpFrac) * 22;
         if (score > bestScore) {
           bestScore = score;
-          bestId = py.id ?? boss.id;
+          bestId = pylon.id ?? boss.id;
           bestKind = 'boss_pylon';
-          bestX = py.x;
-          bestY = py.y;
-          const orbAngle = (boss.pylonAngle || 0) + (py.angleOffset || 0);
-          const orbR = py.orbitRadius || 92;
+          bestX = pylon.x;
+          bestY = pylon.y;
+          const orbAngle = (boss.pylonAngle || 0) + (pylon.angleOffset || 0);
+          const orbR = pylon.orbitRadius || 92;
           bestVx = (boss.vx || 0) - Math.sin(orbAngle) * orbR * pylonRotSpeed;
           bestVy = (boss.vy || 0) + Math.cos(orbAngle) * orbR * pylonRotSpeed;
         }

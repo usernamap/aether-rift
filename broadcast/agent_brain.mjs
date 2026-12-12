@@ -254,10 +254,14 @@ export function decideHeuristic(snapshot = {}, voteSummary = null) {
         action = { kind: 'pick', index: winner.index };
         commentary = `Chat takes #${winner.index + 1} ${chosen?.name || 'Module'} (${winner.votes}v) — locking build!`;
         chatReply = `Chat voted ${winner.command} -> Equipping ${chosen?.name || `Choice ${winner.index + 1}`}!`;
-      } else if (winner.kind === 'reroll' && state.rerolls > 0) {
-        action = { kind: 'reroll', index: 0 };
-        commentary = `Chat triggers REROLL (${winner.votes}v) — spinning fresh Rift modules!`;
-        chatReply = `Chat voted !reroll -> Cycling the upgrade draft!`;
+      } else if (winner.kind === 'reroll') {
+        if (state.rerolls > 0) {
+          action = { kind: 'reroll', index: 0 };
+          commentary = `Chat triggers REROLL (${winner.votes}v) — spinning fresh Rift modules!`;
+          chatReply = `Chat voted !reroll -> Cycling the upgrade draft!`;
+        } else {
+          commentary = `Chat called !reroll (0 charges left) — locking best available upgrade!`;
+        }
       } else if (
         winner.kind === 'banish' &&
         state.banishes > 0 &&
@@ -489,6 +493,8 @@ function createCodexAppServerClient({
   let stderrFd = null;
   let stderrPath = '';
   let threadId = null;
+  let threadTurnCount = 0;
+  const MAX_TURNS_PER_THREAD = 30;
   let initialized = false;
   let nextReqId = 1;
   let stdoutBuf = '';
@@ -659,6 +665,7 @@ function createCodexAppServerClient({
       );
 
       threadId = started?.thread?.id || started?.threadId || null;
+      threadTurnCount = 0;
       if (!threadId) {
         throw new Error('Codex thread/start returned no threadId');
       }
@@ -669,8 +676,37 @@ function createCodexAppServerClient({
     }
   }
 
+  async function rotateThreadIfNeeded(timeoutMs) {
+    if (!proc || !initialized || !threadId || threadTurnCount < MAX_TURNS_PER_THREAD) return;
+    const oldId = threadId;
+    try {
+      await request('thread/archive', { threadId: oldId }, 600);
+    } catch {
+      // Best-effort archive
+    }
+    const started = await request(
+      'thread/start',
+      {
+        model,
+        approvalPolicy: 'never',
+        sandbox: 'read-only',
+        ephemeral: true,
+        baseInstructions: CODEX_SYSTEM_INSTRUCTIONS,
+      },
+      Math.max(2000, timeoutMs),
+    );
+    const nextId = started?.thread?.id || started?.threadId || null;
+    if (nextId) {
+      threadId = nextId;
+      threadTurnCount = 0;
+      log(`Rotated persistent Codex thread after ${MAX_TURNS_PER_THREAD} turns.`);
+    }
+  }
+
   async function queryTurn(prompt, timeoutMs) {
     await ensureReady(timeoutMs);
+    await rotateThreadIfNeeded(timeoutMs);
+    threadTurnCount += 1;
 
     return new Promise((resolve, reject) => {
       let settled = false;

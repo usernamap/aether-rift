@@ -111,8 +111,10 @@ function hexAlpha(hex, alpha) {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-function createSpriteCache() {
+function createSpriteCache(scale = 1) {
+  const safeScale = scale >= 2.1 ? 3 : scale >= 1.35 ? 2 : 1;
   return {
+    scale: safeScale,
     backdrops: [null, null, null, null, null],
     enemyBullets: new Map(),
     playerBolts: new Map(),
@@ -133,17 +135,20 @@ function paintRadialCloud(g, x, y, r0, r1, c0, c1, c2) {
 }
 
 /**
- * Lazily pre-bakes 5 distinct 1280×720 cosmic nebula backdrops (1 per biome).
- * Zero per-frame radial gradient cost during gameplay!
+ * Lazily pre-bakes 5 distinct cosmic nebula backdrops (1 per biome) scaled up to
+ * native 4K UHD (3840×2160 when cache.scale === 3) for razor-sharp rendering!
+ * Zero per-frame radial gradient cost during gameplay.
  */
 function getBackdropCanvas(cache, biomeIndex = 0) {
   const idx = ((biomeIndex | 0) % 5 + 5) % 5;
   if (cache.backdrops[idx]) return cache.backdrops[idx];
 
-  const c = makeOffscreenCanvas(ARENA_W, ARENA_H);
+  const sc = cache.scale || 1;
+  const c = makeOffscreenCanvas(ARENA_W * sc, ARENA_H * sc);
   if (!c) return null;
   const g = c.getContext('2d');
   if (!g) return null;
+  if (sc !== 1) g.scale(sc, sc);
 
   g.fillStyle = BIOME_BG_FALLBACKS[idx] || '#050814';
   g.fillRect(0, 0, ARENA_W, ARENA_H);
@@ -242,12 +247,14 @@ function getEnemyBulletSprite(cache, colorHex) {
   let sprite = cache.enemyBullets.get(key);
   if (sprite) return sprite;
 
+  const sc = cache.scale || 1;
   const size = 48;
   const half = size * 0.5;
-  const c = makeOffscreenCanvas(size, size);
+  const c = makeOffscreenCanvas(size * sc, size * sc);
   if (!c) return null;
   const g = c.getContext('2d');
   if (!g) return null;
+  if (sc !== 1) g.scale(sc, sc);
 
   const { r, g: gr, b } = parseHexToRgb(key);
 
@@ -278,13 +285,15 @@ function getPlayerBoltSprite(cache, colorHex) {
   let sprite = cache.playerBolts.get(key);
   if (sprite) return sprite;
 
+  const sc = cache.scale || 1;
   const w = 64;
   const h = 32;
   const cy = h * 0.5;
-  const c = makeOffscreenCanvas(w, h);
+  const c = makeOffscreenCanvas(w * sc, h * sc);
   if (!c) return null;
   const g = c.getContext('2d');
   if (!g) return null;
+  if (sc !== 1) g.scale(sc, sc);
 
   const { r, g: gr, b } = parseHexToRgb(key);
 
@@ -322,12 +331,14 @@ function getGlowBlobSprite(cache, colorHex) {
   let sprite = cache.glowBlobs.get(key);
   if (sprite) return sprite;
 
+  const sc = cache.scale || 1;
   const size = 96;
   const half = size * 0.5;
-  const c = makeOffscreenCanvas(size, size);
+  const c = makeOffscreenCanvas(size * sc, size * sc);
   if (!c) return null;
   const g = c.getContext('2d');
   if (!g) return null;
+  if (sc !== 1) g.scale(sc, sc);
 
   const { r, g: gr, b } = parseHexToRgb(key);
   const grad = g.createRadialGradient(half, half, 2, half, half, half);
@@ -344,12 +355,14 @@ function getGlowBlobSprite(cache, colorHex) {
 
 function getRiftWakeSprite(cache) {
   if (cache.riftWake) return cache.riftWake;
+  const sc = cache.scale || 1;
   const size = 64;
   const half = size * 0.5;
-  const c = makeOffscreenCanvas(size, size);
+  const c = makeOffscreenCanvas(size * sc, size * sc);
   if (!c) return null;
   const g = c.getContext('2d');
   if (!g) return null;
+  if (sc !== 1) g.scale(sc, sc);
 
   const halo = g.createRadialGradient(half, half, 3, half, half, half);
   halo.addColorStop(0, 'rgba(218, 174, 255, 0.92)');
@@ -371,12 +384,14 @@ function getRiftWakeSprite(cache) {
 
 function getHorizonOrbSprite(cache) {
   if (cache.horizonOrb) return cache.horizonOrb;
+  const sc = cache.scale || 1;
   const size = 72;
   const half = size * 0.5;
-  const c = makeOffscreenCanvas(size, size);
+  const c = makeOffscreenCanvas(size * sc, size * sc);
   if (!c) return null;
   const g = c.getContext('2d');
   if (!g) return null;
+  if (sc !== 1) g.scale(sc, sc);
 
   const halo = g.createRadialGradient(half, half, 5, half, half, half);
   halo.addColorStop(0, 'rgba(255, 214, 118, 0.92)');
@@ -403,12 +418,14 @@ function getHorizonOrbSprite(cache) {
 
 function getShardSprite(cache) {
   if (cache.shardGem) return cache.shardGem;
+  const sc = cache.scale || 1;
   const size = 40;
   const half = size * 0.5;
-  const c = makeOffscreenCanvas(size, size);
+  const c = makeOffscreenCanvas(size * sc, size * sc);
   if (!c) return null;
   const g = c.getContext('2d');
   if (!g) return null;
+  if (sc !== 1) g.scale(sc, sc);
 
   const halo = g.createRadialGradient(half, half, 1, half, half, half);
   halo.addColorStop(0, 'rgba(116, 255, 246, 0.72)');
@@ -477,8 +494,10 @@ function drawStarfield(ctx, stars, player, clock, reducedMotion, biomeIndex = 0)
     const alpha = t === 0 ? twinkle * 0.78 : twinkle;
     ctx.fillStyle = `rgba(${palette[t]}, ${alpha.toFixed(3)})`;
 
-    const rad = stars.r[i];
-    ctx.fillRect(sx - rad * 0.5, sy - rad * 0.5, rad, rad);
+    const rad = stars.r[i] * 0.55;
+    ctx.beginPath();
+    ctx.arc(sx, sy, rad, 0, TWO_PI);
+    ctx.fill();
   }
   ctx.restore();
 }
@@ -3254,9 +3273,10 @@ function addDirectionalShake(renderer, magnitude, dirX, dirY) {
  * 8 enemies + Elite affixes, 5 distinct bosses, hazards, Synergy FX, AI Mind overlay,
  * particle pool, afterimages, directional screen-shake, and tactical HUD overlays.
  */
-export function createRenderer(canvas) {
+export function createRenderer(canvas, options = {}) {
+  const useDesync = options && options.desynchronized !== undefined ? Boolean(options.desynchronized) : true;
   const ctx = canvas && typeof canvas.getContext === 'function'
-    ? canvas.getContext('2d', { alpha: false, desynchronized: true }) || canvas.getContext('2d')
+    ? canvas.getContext('2d', { alpha: false, desynchronized: useDesync }) || canvas.getContext('2d')
     : null;
 
   const afterimages = new Array(MAX_AFTERIMAGES);
@@ -3329,7 +3349,7 @@ export function resizeRenderer(renderer, cssWidth, cssHeight, dpr = 1) {
   const w = Math.max(1, rawW);
   const h = Math.max(1, rawH);
   const rawDpr = Number(dpr);
-  const safeDpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(2.5, Math.max(1, rawDpr)) : 1;
+  const safeDpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(3, Math.max(1, rawDpr)) : 1;
 
   const physW = Math.max(1, Math.round(w * safeDpr));
   const physH = Math.max(1, Math.round(h * safeDpr));
@@ -3342,6 +3362,11 @@ export function resizeRenderer(renderer, cssWidth, cssHeight, dpr = 1) {
   const physScale = Math.min(physW / ARENA_W, physH / ARENA_H);
   const physOffsetX = (physW - ARENA_W * physScale) * 0.5;
   const physOffsetY = (physH - ARENA_H * physScale) * 0.5;
+
+  const desiredSpriteScale = physScale >= 2.1 ? 3 : physScale >= 1.35 ? 2 : 1;
+  if (renderer.sprites && renderer.sprites.scale !== desiredSpriteScale) {
+    renderer.sprites = createSpriteCache(desiredSpriteScale);
+  }
 
   const vp = renderer.viewport;
   vp.cssWidth = w;
