@@ -187,7 +187,7 @@ Keep existing helper exports (`UPGRADE_CATALOG`, `getUpgradeById`, `getUpgradeSt
 - **`broadcast/ffmpeg_pipeline.mjs`**:
   - Builds & spawns `ffmpeg` pipelines reading WebM/VP8+Opus (or raw frames+PCM) on `stdin` and outputting:
     - `local`: H.264 (`libx264` or macOS hardware `h264_videotoolbox` fallback!) + AAC 48 kHz stereo `1280×720@60` or `1920×1080@60` MP4 file (`-movflags +faststart`).
-    - `youtube`: FLV over RTMPS `rtmps://a.rtmps.youtube.com/live2/<KEY>` (2s keyframe interval `-g 120`, 4500–6000 kbps CBR, AAC 128k 48 kHz — exact YouTube Live ingest spec!).
+    - `youtube`: FLV over RTMP `rtmp://a.rtmp.youtube.com/live2/<KEY>` (optional RTMPS `rtmps://a.rtmps.youtube.com/live2/<KEY>`, 2s keyframe interval `-g 120`, 4500–6000 kbps CBR, AAC 128k 48 kHz — exact YouTube Live ingest spec!).
     - `twitch`: FLV over RTMP `rtmp://live.twitch.tv/app/<KEY>` (exact Twitch ingest spec!).
     - `dual`: Single encode + `ffmpeg` **`-f tee`** muxer pushing simultaneously to **YouTube Live AND Twitch Live** with zero double-CPU encoding cost!
   - Masks stream keys in ALL logs (`<REDACTED>`) — strict `INV-SEC`!

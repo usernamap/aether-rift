@@ -1553,7 +1553,7 @@ describe('V2 Broadcast Studio Unit Tests (YouTube Chat, Twitch IRC, Vote Aggrega
     });
     assert.ok(ytArgs.includes('-g') && ytArgs[ytArgs.indexOf('-g') + 1] === '120');
     assert.ok(ytArgs.includes('flv'));
-    assert.ok(ytArgs.some((a) => a === `rtmps://a.rtmps.youtube.com/live2/${ytSecret}`));
+    assert.ok(ytArgs.some((a) => a === `rtmp://a.rtmp.youtube.com/live2/${ytSecret}`));
 
     // 3. twitch RTMP
     const twArgs = buildFfmpegArgs({
@@ -1595,7 +1595,7 @@ describe('V2 Broadcast Studio Unit Tests (YouTube Chat, Twitch IRC, Vote Aggrega
     const strAuto = redactedAuto.join(' ');
     assert.ok(!strAuto.includes(ytSecret), 'INV-SEC violated: auto redactFfmpegArgs leaked youtubeKey!');
     assert.ok(!strAuto.includes(twSecret), 'INV-SEC violated: auto redactFfmpegArgs leaked twitchKey!');
-    assert.ok(strAuto.includes('rtmps://a.rtmps.youtube.com/live2/<REDACTED>'));
+    assert.ok(strAuto.includes('rtmp://a.rtmp.youtube.com/live2/<REDACTED>'));
     assert.ok(strAuto.includes('rtmp://live.twitch.tv/app/<REDACTED>'));
   });
 
@@ -1646,7 +1646,7 @@ describe('V2 Broadcast Studio Unit Tests (YouTube Chat, Twitch IRC, Vote Aggrega
 
     // Valid keys with letters, digits, hyphens, underscores, and dots MUST be accepted cleanly
     const ytValidArgs = buildFfmpegArgs({ target: 'youtube', youtubeKey: validKey, resolution: '1280x720', fps: 60 });
-    assert.ok(ytValidArgs.includes(`rtmps://a.rtmps.youtube.com/live2/${validKey}`));
+    assert.ok(ytValidArgs.includes(`rtmp://a.rtmp.youtube.com/live2/${validKey}`));
 
     const twValidArgs = buildFfmpegArgs({ target: 'twitch', twitchKey: validKey, resolution: '1280x720', fps: 60 });
     assert.ok(twValidArgs.includes(`rtmp://live.twitch.tv/app/${validKey}`));

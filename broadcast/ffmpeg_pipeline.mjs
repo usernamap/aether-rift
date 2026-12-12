@@ -19,7 +19,8 @@ export const DEFAULT_STREAM_ENV_PATH = path.join(
 );
 
 export const VALID_TARGETS = Object.freeze(['local', 'youtube', 'twitch', 'dual']);
-export const YOUTUBE_RTMP_BASE = 'rtmps://a.rtmps.youtube.com/live2/';
+export const YOUTUBE_RTMP_BASE = 'rtmp://a.rtmp.youtube.com/live2/';
+export const YOUTUBE_RTMPS_BASE = 'rtmps://a.rtmps.youtube.com/live2/';
 export const TWITCH_RTMP_BASE = 'rtmp://live.twitch.tv/app/';
 
 /**
@@ -198,6 +199,7 @@ export function buildFfmpegArgs({
   outFile = '/tmp/aether-rift-preview.mp4',
   youtubeKey = '',
   twitchKey = '',
+  youtubeRtmpBase = YOUTUBE_RTMP_BASE,
   resolution = '1280x720',
   fps = 60,
   bitrate,
@@ -229,6 +231,11 @@ export function buildFfmpegArgs({
   const cleanYoutubeKey = typeof youtubeKey === 'string' ? youtubeKey.trim() : '';
   const cleanTwitchKey = typeof twitchKey === 'string' ? twitchKey.trim() : '';
   const SAFE_STREAM_KEY_RE = /^[A-Za-z0-9_.-]+$/;
+  const SAFE_YT_BASE_RE = /^rtmps?:\/\/[A-Za-z0-9.-]+(?::\d{2,5})?\/live2\/$/;
+  const cleanYoutubeBase = typeof youtubeRtmpBase === 'string' ? youtubeRtmpBase.trim() : YOUTUBE_RTMP_BASE;
+  if (!SAFE_YT_BASE_RE.test(cleanYoutubeBase)) {
+    throw new Error('Invalid youtubeRtmpBase: expected rtmp(s)://<host>/live2/.');
+  }
 
   if (cleanYoutubeKey && !SAFE_STREAM_KEY_RE.test(cleanYoutubeKey)) {
     throw new Error('Invalid YOUTUBE_STREAM_KEY format: disallowed characters detected (expected [A-Za-z0-9_.-]+).');
@@ -363,7 +370,7 @@ export function buildFfmpegArgs({
       'no_duration_filesize',
       '-f',
       'flv',
-      `${YOUTUBE_RTMP_BASE}${cleanYoutubeKey}`,
+      `${cleanYoutubeBase}${cleanYoutubeKey}`,
     );
   } else if (normalizedTarget === 'twitch') {
     if (fallbackSilentAudio) {
@@ -382,7 +389,7 @@ export function buildFfmpegArgs({
     // Single H.264 + AAC encode fanned out to BOTH YouTube Live & Twitch Live via -f tee.
     // `+global_header` ensures SPS/PPS and AAC AudioSpecificConfig are written into each FLV slave.
     const teeTarget =
-      `[f=flv:onfail=ignore]${YOUTUBE_RTMP_BASE}${cleanYoutubeKey}|` +
+      `[f=flv:onfail=ignore]${cleanYoutubeBase}${cleanYoutubeKey}|` +
       `[f=flv:onfail=ignore]${TWITCH_RTMP_BASE}${cleanTwitchKey}`;
     args.push(
       '-flags',
