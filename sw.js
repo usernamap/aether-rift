@@ -5,7 +5,7 @@
  * - Post-precache skipWaiting + clients.claim so returning tabs receive v2.1 immediately on reload
  */
 
-const CACHE_NAME = 'aether-rift-v10';
+const CACHE_NAME = 'aether-rift-v11';
 
 const CORE_ASSETS = [
   './',

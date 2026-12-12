@@ -1134,6 +1134,9 @@ function initApp() {
     if (mode === 'daily') {
       hudSeedBadge.textContent = `DAILY · ${label}`;
       hudSeedBadge.dataset.mode = 'daily';
+    } else if (mode === 'odyssey') {
+      hudSeedBadge.textContent = 'ODYSSEY';
+      hudSeedBadge.dataset.mode = 'odyssey';
     } else if (mode === 'custom') {
       hudSeedBadge.textContent = `SEED · ${label}`;
       hudSeedBadge.dataset.mode = 'custom';
@@ -2128,7 +2131,7 @@ function initApp() {
     syncHud(previewSim);
     refreshDailyDateLabel();
     syncHudActionAvailability();
-    document.title = 'AETHER RIFT v2.0 — Gravity Bullet-Hell Arena';
+    document.title = 'AETHER RIFT — Endless Cosmic Odyssey';
   }
 
   // --- Run Lifecycle ---
