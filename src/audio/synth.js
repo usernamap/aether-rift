@@ -234,11 +234,12 @@ function safeStop(node) {
  * Creates the procedural Web Audio API sound engine for AETHER RIFT.
  * Safe in headless/Node/restricted environments where AudioContext is absent or blocked.
  */
-export function createAudioEngine() {
+export function createAudioEngine(options = {}) {
   let ctx = null;
   let masterGain = null;
   let masterFilter = null;
   let compressor = null;
+  let localMonitorGain = null;
   let mediaStreamDest = null;
   let sfxBusGain = null;
   let droneBusGain = null;
@@ -265,6 +266,7 @@ export function createAudioEngine() {
 
   // State
   let muted = false;
+  let localMonitorMuted = Boolean(options?.muteLocalMonitor);
   let volume = 0.65;
   let suspended = false;
   let disposed = false;
@@ -379,9 +381,13 @@ export function createAudioEngine() {
     compressor.attack.setValueAtTime(0.003, now);
     compressor.release.setValueAtTime(0.16, now);
 
+    localMonitorGain = ctx.createGain();
+    localMonitorGain.gain.setValueAtTime(localMonitorMuted ? 0 : 1, now);
+
     masterGain.connect(masterFilter);
     masterFilter.connect(compressor);
-    compressor.connect(ctx.destination);
+    compressor.connect(localMonitorGain);
+    localMonitorGain.connect(ctx.destination);
 
     // Sub-buses
     sfxBusGain = ctx.createGain();
@@ -2133,6 +2139,23 @@ export function createAudioEngine() {
     return mediaStreamDest?.stream ?? null;
   }
 
+  function setLocalMonitorMuted(bool) {
+    localMonitorMuted = Boolean(bool);
+    if (!ctx || disposed || !localMonitorGain) return;
+    const now = ctx.currentTime;
+    const target = localMonitorMuted ? 0 : 1;
+    try {
+      localMonitorGain.gain.cancelScheduledValues(now);
+      localMonitorGain.gain.setValueAtTime(target, now);
+    } catch {
+      localMonitorGain.gain.value = target;
+    }
+  }
+
+  function isLocalMonitorMuted() {
+    return localMonitorMuted;
+  }
+
   function setMuted(bool) {
     muted = Boolean(bool);
     if (!ctx || disposed) return;
@@ -2527,6 +2550,7 @@ export function createAudioEngine() {
     safeDisconnect(masterGain);
     safeDisconnect(masterFilter);
     safeDisconnect(compressor);
+    safeDisconnect(localMonitorGain);
     safeDisconnect(mediaStreamDest);
 
     if (ctx && typeof ctx.close === 'function') {
@@ -2541,6 +2565,7 @@ export function createAudioEngine() {
     masterGain = null;
     masterFilter = null;
     compressor = null;
+    localMonitorGain = null;
     mediaStreamDest = null;
     sfxBusGain = null;
     droneBusGain = null;
@@ -2569,6 +2594,8 @@ export function createAudioEngine() {
   return {
     unlock,
     getMediaStream,
+    setLocalMonitorMuted,
+    isLocalMonitorMuted,
     setMuted,
     setVolume,
     isMuted,

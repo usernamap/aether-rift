@@ -430,6 +430,7 @@ function buildBroadcastPageUrl(baseOrigin, customUrl, port, fps, resolution, noC
   targetUrl.searchParams.set('resolution', resolution);
   if (!noChrome) {
     targetUrl.searchParams.set('capture', '1');
+    targetUrl.searchParams.set('local_mute', '1');
     targetUrl.searchParams.set('media', `ws://127.0.0.1:${port}/media`);
     targetUrl.searchParams.set('fps', String(fps));
   }
@@ -1006,6 +1007,7 @@ export async function startBroadcastStudio(options = {}) {
     chromeProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-rift-chrome-'));
     const chromeArgs = [
       ...(options.headed ? [] : ['--headless=new']),
+      '--mute-audio',
       '--autoplay-policy=no-user-gesture-required',
       `--window-size=${winWidth},${winHeight}`,
       '--use-gl=angle',

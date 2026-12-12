@@ -279,6 +279,10 @@ function initApp() {
     isBroadcastMode || urlParams.get('agent') === '1' || urlParams.get('agent') === 'true';
   const isCaptureMode =
     urlParams.get('capture') === '1' || urlParams.get('capture') === 'true';
+  const isLocalAudioMuted =
+    isCaptureMode ||
+    urlParams.get('local_mute') === '1' ||
+    urlParams.get('local_mute') === 'true';
   const bridgeUrlParam = normalizeBridgeWsUrl(urlParams.get('bridge') || '');
   const mediaUrlParam = normalizeBridgeWsUrl(urlParams.get('media') || '');
   const captureFps = Math.max(15, Math.min(60, Number(urlParams.get('fps')) || 60));
@@ -461,7 +465,7 @@ function initApp() {
 
   // --- Core Subsystems ---
   const renderer = createRenderer(canvas);
-  const audio = createAudioEngine();
+  const audio = createAudioEngine({ muteLocalMonitor: isLocalAudioMuted });
   let settings = loadSettings(storage);
   let unlockedLoreSet = new Set(loadLoreCodex(storage));
   let codexCategoryFilter = 'ALL';
@@ -1940,6 +1944,9 @@ function initApp() {
       captureCtx = captureCanvas.getContext('2d', { alpha: false });
     }
 
+    if (typeof audio.setLocalMonitorMuted === 'function') {
+      audio.setLocalMonitorMuted(true);
+    }
     audio.unlock();
     if (!settings.muted) {
       audio.resume();
