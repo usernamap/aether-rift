@@ -626,7 +626,7 @@ function drawReplayBadge(ctx, hudState, sim, reducedMotion) {
 
 function drawTelemetryOverlay(ctx, hudState, sim, perfStats) {
   const x = 16;
-  const w = 246;
+  const w = 336;
   const h = 168;
   const y = ARENA_H - h - 16;
 
@@ -662,38 +662,38 @@ function drawTelemetryOverlay(ctx, hudState, sim, perfStats) {
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = '#73ecff';
-  ctx.fillText('F3 TELEMETRY // ENGINE PROFILER', x + 9, y + 11);
+  ctx.fillText('F3 TELEMETRY // ENGINE PROFILER', x + 12, y + 11);
 
   // Metrics rows
   ctx.font = '600 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace';
-  const leftX = x + 10;
-  const rightX = x + w - 10;
+  const leftX = x + 12;
+  const rightX = x + w - 12;
   let rowY = y + 34;
   const step = 15;
 
   const fpsColor = fps >= 55 ? '#54f5b4' : fps >= 35 ? '#ffd066' : '#ff5678';
   ctx.fillStyle = '#8fa9cc';
   ctx.textAlign = 'left';
-  ctx.fillText('FPS / FRAME', leftX, rowY);
+  ctx.fillText('FPS', leftX, rowY);
   ctx.textAlign = 'right';
   ctx.fillStyle = fpsColor;
   const msText = simMs !== null
-    ? `${fps.toFixed(1)}  (${frameMs.toFixed(2)}ms | sim ${simMs.toFixed(2)})`
-    : `${fps.toFixed(1)}  (${frameMs.toFixed(2)} ms)`;
+    ? `${fps.toFixed(1)} (${frameMs.toFixed(2)}ms | sim ${simMs.toFixed(2)})`
+    : `${fps.toFixed(1)} (${frameMs.toFixed(2)} ms)`;
   ctx.fillText(msText, rightX, rowY);
 
   rowY += step;
   ctx.fillStyle = '#8fa9cc';
   ctx.textAlign = 'left';
-  ctx.fillText('BULLETS / ENEMIES', leftX, rowY);
+  ctx.fillText('ENTITIES', leftX, rowY);
   ctx.textAlign = 'right';
   ctx.fillStyle = '#e8f4ff';
-  ctx.fillText(`${bulletsCount} / ${enemiesCount}`, rightX, rowY);
+  ctx.fillText(`${bulletsCount} bul · ${enemiesCount} enm`, rightX, rowY);
 
   rowY += step;
   ctx.fillStyle = '#8fa9cc';
   ctx.textAlign = 'left';
-  ctx.fillText('SPATIAL GRID CELLS', leftX, rowY);
+  ctx.fillText('SPATIAL GRID', leftX, rowY);
   ctx.textAlign = 'right';
   ctx.fillStyle = '#c8a6ff';
   ctx.fillText(
@@ -715,15 +715,15 @@ function drawTelemetryOverlay(ctx, hudState, sim, perfStats) {
   rowY += step;
   ctx.fillStyle = '#8fa9cc';
   ctx.textAlign = 'left';
-  ctx.fillText('STATE HASH', leftX, rowY);
+  ctx.fillText('HASH', leftX, rowY);
   ctx.textAlign = 'right';
   ctx.fillStyle = '#5cf6ff';
   ctx.fillText(`0x${stateHash}`, rightX, rowY);
 
   // Mini live frame-time sparkline (bottom 38px)
-  const gx = x + 10;
+  const gx = x + 12;
   const gy = y + h - 46;
-  const gw = w - 20;
+  const gw = w - 24;
   const gh = 34;
 
   ctx.fillStyle = 'rgba(10, 18, 36, 0.85)';

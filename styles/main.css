@@ -1490,6 +1490,61 @@
     white-space: nowrap !important;
   }
 
+  @media (min-width: 1024px) {
+    .hud-header {
+      flex-wrap: nowrap;
+      gap: 0.65rem;
+      padding: 0.42rem 0.75rem;
+    }
+
+    .hud-brand {
+      flex: 0 1 auto;
+      min-inline-size: 0;
+    }
+
+    .seed-badge {
+      max-inline-size: 11.5rem;
+    }
+
+    .hud-metrics {
+      flex: 0 1 auto;
+      flex-wrap: nowrap;
+      min-inline-size: 0;
+      gap: 0.7rem;
+    }
+
+    .hud-stat {
+      min-inline-size: auto;
+    }
+
+    .hud-stat-chrono {
+      min-inline-size: 5.5rem;
+    }
+
+    .hud-actions {
+      flex: 0 0 auto;
+      flex-wrap: nowrap;
+      gap: 0.3rem;
+    }
+
+    .hud-btn {
+      padding: 0.28rem 0.48rem;
+      gap: 0.28rem;
+      font-size: 0.76rem;
+      white-space: nowrap;
+    }
+  }
+
+  @media (min-width: 1024px) and (max-width: 1179px) {
+    .hud-btn-label {
+      display: none;
+    }
+
+    .seed-badge {
+      max-inline-size: 9.5rem;
+    }
+  }
+
   @media (max-width: 780px) {
     .hud-btn-label {
       display: none;
