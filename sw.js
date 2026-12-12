@@ -1,11 +1,11 @@
 /**
  * AETHER RIFT v2.0 Service Worker
- * - Atomic versioned precache (aether-rift-v5) using relative ./ paths for GitHub Pages subpath compatibility
+ * - Atomic versioned precache (aether-rift-v6) using relative ./ paths for GitHub Pages subpath compatibility
  * - Coherent version-locked cache-first graph for HTML navigations & core static assets (zero mixed-version skew)
- * - Clean versioned activation so live tabs keep a consistent asset graph until reload
+ * - Post-precache skipWaiting + clients.claim so returning tabs receive v2.0 immediately on reload
  */
 
-const CACHE_NAME = 'aether-rift-v5';
+const CACHE_NAME = 'aether-rift-v6';
 
 const CORE_ASSETS = [
   './',
@@ -48,7 +48,7 @@ self.addEventListener('install', (event) => {
           await cache.put(assetUrl, res);
         })
       )
-    )
+    ).then(() => self.skipWaiting())
   );
 });
 
@@ -60,7 +60,7 @@ self.addEventListener('activate', (event) => {
           .filter((key) => key.startsWith('aether-rift-') && key !== CACHE_NAME)
           .map((key) => caches.delete(key))
       )
-    )
+    ).then(() => self.clients.claim())
   );
 });
 
