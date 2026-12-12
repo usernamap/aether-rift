@@ -1777,7 +1777,7 @@ function initApp() {
     footerPwaState.textContent = 'Caching Offline…';
     const registerSw = () => {
       navigator.serviceWorker
-        .register('./sw.js')
+        .register('./sw.js', { updateViaCache: 'none' })
         .then(() => navigator.serviceWorker.ready)
         .then((registration) => {
           footerPwaState.textContent =

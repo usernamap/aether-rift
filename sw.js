@@ -1,11 +1,11 @@
 /**
  * AETHER RIFT Service Worker
- * - Atomic versioned precache (aether-rift-v3) using relative ./ paths for GitHub Pages subpath compatibility
+ * - Atomic versioned precache (aether-rift-v4) using relative ./ paths for GitHub Pages subpath compatibility
  * - Coherent version-locked cache-first graph for HTML navigations & core static assets (zero mixed-version skew)
  * - Clean versioned activation so live tabs keep a consistent asset graph until reload
  */
 
-const CACHE_NAME = 'aether-rift-v3';
+const CACHE_NAME = 'aether-rift-v4';
 
 const CORE_ASSETS = [
   './',
@@ -35,7 +35,17 @@ const CORE_ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(CORE_ASSETS))
+    caches.open(CACHE_NAME).then((cache) =>
+      Promise.all(
+        CORE_ASSETS.map(async (assetUrl) => {
+          const res = await fetch(new Request(assetUrl, { cache: 'reload' }));
+          if (!res.ok) {
+            throw new Error(`Failed to precache ${assetUrl}: HTTP ${res.status}`);
+          }
+          await cache.put(assetUrl, res);
+        })
+      )
+    )
   );
 });
 
