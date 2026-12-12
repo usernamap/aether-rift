@@ -1646,8 +1646,8 @@ function initApp() {
     ctx.fillText(titleStr, topX, 22);
     topX += Math.ceil(ctx.measureText(titleStr).width) + 12;
 
-    const resBadge = ch >= 2160 ? '4K UHD' : ch >= 1440 ? '1440P' : ch >= 1080 ? '1080P' : '720P';
-    const pillText = `LIVE · ${resBadge} ${captureFps}FPS`;
+    const resBadge = ch >= 2160 ? '4K60 STUDIO' : ch >= 1440 ? '1440P STUDIO' : ch >= 1080 ? '1080P STUDIO' : '720P STUDIO';
+    const pillText = `LIVE · ${resBadge}`;
     ctx.font = '800 10.5px ui-monospace, Menlo, Consolas, monospace';
     const pillW = Math.max(134, Math.ceil(ctx.measureText(pillText).width) + 20);
     ctx.fillStyle = 'rgba(225, 29, 72, 0.28)';
@@ -1819,10 +1819,11 @@ function initApp() {
         const nextY = drawBroadcastWrappedText(ctx, u.description || '', cx + 14, cy + 84, cardW - 28, 18, 6);
 
         const hint = getUpgradeHintText(u);
-        if (hint) {
-          ctx.fillStyle = u.tier === 4 ? '#fda4af' : '#fde68a';
+        const hintText = typeof hint === 'string' ? hint : (hint && typeof hint.text === 'string' ? hint.text : '');
+        if (hintText) {
+          ctx.fillStyle = (hint && hint.isRisk) || u.tier === 4 ? '#fda4af' : '#fde68a';
           ctx.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
-          drawBroadcastWrappedText(ctx, hint, cx + 14, Math.max(nextY + 8, cy + 216), cardW - 28, 16, 3);
+          drawBroadcastWrappedText(ctx, hintText, cx + 14, Math.max(nextY + 8, cy + 216), cardW - 28, 16, 3);
         }
 
         ctx.fillStyle = isBanishSelected ? '#fda4af' : isPickSelected ? '#6ee7b7' : '#fbbf24';
@@ -1925,7 +1926,9 @@ function initApp() {
     ctx.fillText(`SECTOR: ${biomeLabel}`, 28, 620);
 
     ctx.fillStyle = '#94a3b8';
-    ctx.fillText('CHAT: !1 !2 !3 · !reroll · !banish 1-3 · !aggro !graze !survive !boss', 466, 620);
+    const cmdLine = 'VOTE: !1 !2 !3 !reroll !banish !boss  |  PLAY: usernamap.github.io/aether-rift';
+    const cmdX = Math.max(360, 962 - Math.ceil(ctx.measureText(cmdLine).width));
+    ctx.fillText(cmdLine, cmdX, 620);
 
     for (let i = 0; i < Math.min(3, tacticalFeed.length); i += 1) {
       ctx.fillStyle = i === 0 ? '#f1f5f9' : '#94a3b8';

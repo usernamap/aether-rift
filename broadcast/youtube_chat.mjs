@@ -324,8 +324,9 @@ export function createYouTubeChatBridge({
   refreshToken,
   broadcastId = '',
   liveChatId: initialLiveChatId = '',
-  pollMinIntervalMs = 2500,
-  sendMinIntervalMs = 4500,
+  pollMinIntervalMs = 5000,
+  idlePollIntervalMs = 12000,
+  sendMinIntervalMs = 30000,
   fetchImpl = globalThis.fetch,
   onMessage,
   onCommand,
@@ -342,11 +343,14 @@ export function createYouTubeChatBridge({
   let running = false;
   let pollTimer = null;
   let lastSendAt = 0;
+  let lastViewerMsgAt = 0;
   let initialPollDone = false;
   let consecutiveErrors = 0;
   let apiDisabledLogged = false;
   let apiDisabled = false;
+  let quotaExhausted = false;
   const seenMessageIds = new Set();
+  const recentSentTexts = new Set();
 
   const log = (msg) => {
     if (typeof onLog === 'function') {
@@ -495,11 +499,16 @@ export function createYouTubeChatBridge({
       consecutiveErrors = 0;
       apiDisabled = false;
       apiDisabledLogged = false;
+      quotaExhausted = false;
       if (data?.nextPageToken) {
         nextPageToken = data.nextPageToken;
       }
+      const chatRecentlyActive = lastViewerMsgAt > 0 && Date.now() - lastViewerMsgAt < 180000;
+      const baseFloor = chatRecentlyActive ? pollMinIntervalMs : Math.max(pollMinIntervalMs, idlePollIntervalMs);
       if (Number.isFinite(data?.pollingIntervalMillis)) {
-        nextDelay = Math.max(pollMinIntervalMs, Number(data.pollingIntervalMillis));
+        nextDelay = Math.max(baseFloor, Number(data.pollingIntervalMillis));
+      } else {
+        nextDelay = baseFloor;
       }
 
       const items = Array.isArray(data?.items) ? data.items : [];
@@ -515,6 +524,11 @@ export function createYouTubeChatBridge({
           item?.snippet?.textMessageDetails?.messageText ||
           '';
         if (!text) continue;
+        // Skip our own bot replies echoed back by YouTube Live Chat
+        if (recentSentTexts.has(text.trim())) continue;
+
+        lastViewerMsgAt = Date.now();
+        nextDelay = Math.max(pollMinIntervalMs, Number(data?.pollingIntervalMillis) || pollMinIntervalMs);
 
         const authorDetails = item?.authorDetails || {};
         const message = {
@@ -551,6 +565,8 @@ export function createYouTubeChatBridge({
       const isApiDisabled =
         err?.status === 403 &&
         /has not been used in project|SERVICE_DISABLED|accessNotConfigured/i.test(bodyText);
+      const isQuotaExceeded =
+        err?.status === 403 && /quotaExceeded|dailyLimitExceeded/i.test(bodyText);
 
       if (isApiDisabled) {
         apiDisabled = true;
@@ -567,6 +583,12 @@ export function createYouTubeChatBridge({
           );
         }
         nextDelay = 60000;
+      } else if (isQuotaExceeded) {
+        if (!quotaExhausted) {
+          quotaExhausted = true;
+          reportError(new Error('YouTube Data API v3 daily quota exceeded; backing off quietly to 15m intervals until reset.'));
+        }
+        nextDelay = 900000;
       } else {
         reportError(err);
         nextDelay = Math.min(30000, Math.max(pollMinIntervalMs, 3000 * consecutiveErrors));
@@ -582,7 +604,7 @@ export function createYouTubeChatBridge({
   }
 
   async function sendChat(text) {
-    if (!running || !activeLiveChatId) return false;
+    if (!running || !activeLiveChatId || quotaExhausted) return false;
     const clean = String(text || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 195);
     if (!clean) return false;
 
@@ -591,6 +613,11 @@ export function createYouTubeChatBridge({
       return false;
     }
     lastSendAt = now;
+    recentSentTexts.add(clean);
+    if (recentSentTexts.size > 20) {
+      const oldest = recentSentTexts.values().next().value;
+      if (oldest) recentSentTexts.delete(oldest);
+    }
 
     try {
       await youtubeApi('liveChat/messages', {
@@ -639,6 +666,7 @@ export function createYouTubeChatBridge({
       connected: running && Boolean(activeLiveChatId),
       hasLiveChatId: Boolean(activeLiveChatId),
       apiDisabled,
+      quotaExhausted,
       consecutiveErrors,
     }),
   };
