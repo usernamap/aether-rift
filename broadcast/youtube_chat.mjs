@@ -342,6 +342,8 @@ export function createYouTubeChatBridge({
   let lastSendAt = 0;
   let initialPollDone = false;
   let consecutiveErrors = 0;
+  let apiDisabledLogged = false;
+  let apiDisabled = false;
   const seenMessageIds = new Set();
 
   const log = (msg) => {
@@ -440,7 +442,11 @@ export function createYouTubeChatBridge({
 
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      throw new Error(`YouTube API ${endpoint} HTTP ${res.status}: ${redactText(text.slice(0, 180), secrets)}`);
+      const safeBody = redactText(text.slice(0, 600), secrets);
+      const err = new Error(`YouTube API ${endpoint} HTTP ${res.status}: ${safeBody.slice(0, 240)}`);
+      err.status = res.status;
+      err.rawBody = safeBody;
+      throw err;
     }
     return res.json();
   }
@@ -484,6 +490,8 @@ export function createYouTubeChatBridge({
       });
 
       consecutiveErrors = 0;
+      apiDisabled = false;
+      apiDisabledLogged = false;
       if (data?.nextPageToken) {
         nextPageToken = data.nextPageToken;
       }
@@ -536,8 +544,30 @@ export function createYouTubeChatBridge({
       initialPollDone = true;
     } catch (err) {
       consecutiveErrors += 1;
-      reportError(err);
-      nextDelay = Math.min(30000, Math.max(pollMinIntervalMs, 3000 * consecutiveErrors));
+      const bodyText = `${err?.rawBody || ''} ${err?.message || ''}`;
+      const isApiDisabled =
+        err?.status === 403 &&
+        /has not been used in project|SERVICE_DISABLED|accessNotConfigured/i.test(bodyText);
+
+      if (isApiDisabled) {
+        apiDisabled = true;
+        if (!apiDisabledLogged) {
+          apiDisabledLogged = true;
+          const urlMatch = bodyText.match(/https:\/\/console\.developers\.google\.com\/[^\s"'\\]+/);
+          const enableUrl = urlMatch
+            ? urlMatch[0]
+            : 'https://console.cloud.google.com/apis/library/youtube.googleapis.com';
+          reportError(
+            new Error(
+              `YouTube Data API v3 is disabled on this GCP project. Enable it at ${enableUrl} (retrying quietly every 60s).`,
+            ),
+          );
+        }
+        nextDelay = 60000;
+      } else {
+        reportError(err);
+        nextDelay = Math.min(30000, Math.max(pollMinIntervalMs, 3000 * consecutiveErrors));
+      }
     }
 
     if (running) {
@@ -605,6 +635,7 @@ export function createYouTubeChatBridge({
       running,
       connected: running && Boolean(activeLiveChatId),
       hasLiveChatId: Boolean(activeLiveChatId),
+      apiDisabled,
       consecutiveErrors,
     }),
   };

@@ -170,6 +170,8 @@ export function createTwitchChatBridge({
   let running = false;
   let connected = false;
   let joined = false;
+  let anonymousReadOnly = false;
+  let anonNick = '';
   let reconnectTimer = null;
   let reconnectAttempt = 0;
   let lastSendAt = 0;
@@ -225,7 +227,11 @@ export function createTwitchChatBridge({
     if (parsed.command === '001') {
       joined = true;
       reconnectAttempt = 0;
-      log(`[twitch-chat] Authenticated as ${cleanUser} in #${cleanChannel}`);
+      if (anonymousReadOnly) {
+        log(`[twitch-chat] Connected in read-only mode (${anonNick}) on #${cleanChannel} (viewer votes active)`);
+      } else {
+        log(`[twitch-chat] Authenticated as ${cleanUser} in #${cleanChannel}`);
+      }
       return;
     }
 
@@ -242,7 +248,21 @@ export function createTwitchChatBridge({
     if (parsed.command === 'NOTICE') {
       const notice = parsed.text || '';
       if (/login authentication failed|improperly formatted auth/i.test(notice)) {
-        reportError(new Error(`Twitch IRC auth rejected: ${notice}`));
+        if (!anonymousReadOnly) {
+          anonymousReadOnly = true;
+          anonNick = `justinfan${10000 + Math.floor(Math.random() * 89999)}`;
+          reconnectAttempt = 0;
+          reportError(
+            new Error(
+              `Twitch IRC auth rejected (${notice}); switching to anonymous read-only mode (${anonNick}) on #${cleanChannel} so live viewer votes remain active. Refresh TWITCH_OAUTH_TOKEN (chat:read + chat:edit) to enable bot chat replies.`,
+            ),
+          );
+          try {
+            ws?.close(1000, 'Switching to anonymous read-only IRC');
+          } catch {
+            // Ignore close error
+          }
+        }
       } else if (notice) {
         log(`[twitch-chat] NOTICE: ${notice}`);
       }
@@ -250,8 +270,8 @@ export function createTwitchChatBridge({
     }
 
     if (parsed.command === 'PRIVMSG') {
-      // Prevent bot feedback loop on our own chat replies
-      if (parsed.nick && parsed.nick === cleanUser) return;
+      // Prevent bot feedback loop on our own authenticated chat replies
+      if (!anonymousReadOnly && parsed.nick && parsed.nick === cleanUser) return;
 
       const message = {
         platform: 'twitch',
@@ -283,9 +303,14 @@ export function createTwitchChatBridge({
   }
 
   function connect() {
-    if (!cleanUser || !normalizedToken || !cleanChannel) {
-      reportError(new Error('Twitch IRC credentials incomplete (TWITCH_BOT_USERNAME/OAUTH_TOKEN/CHANNEL).'));
+    if (!cleanChannel) {
+      reportError(new Error('Twitch IRC channel missing (TWITCH_CHANNEL).'));
       return;
+    }
+    if (!anonymousReadOnly && (!cleanUser || !normalizedToken)) {
+      anonymousReadOnly = true;
+      anonNick = `justinfan${10000 + Math.floor(Math.random() * 89999)}`;
+      log(`[twitch-chat] No Twitch OAuth token provided; connecting read-only (${anonNick}) to #${cleanChannel}`);
     }
     if (typeof WebSocketImpl !== 'function') {
       reportError(new Error('Global WebSocket is unavailable in this Node.js runtime (requires Node 22+).'));
@@ -303,8 +328,12 @@ export function createTwitchChatBridge({
     ws.addEventListener('open', () => {
       connected = true;
       rawSend('CAP REQ :twitch.tv/tags twitch.tv/commands');
-      rawSend(`PASS ${normalizedToken}`);
-      rawSend(`NICK ${cleanUser}`);
+      if (anonymousReadOnly) {
+        rawSend(`NICK ${anonNick || 'justinfan48291'}`);
+      } else {
+        rawSend(`PASS ${normalizedToken}`);
+        rawSend(`NICK ${cleanUser}`);
+      }
       rawSend(`JOIN #${cleanChannel}`);
     });
 
@@ -334,7 +363,7 @@ export function createTwitchChatBridge({
   }
 
   function sendChat(text) {
-    if (!running || !connected || !cleanChannel) return false;
+    if (!running || !connected || !cleanChannel || anonymousReadOnly) return false;
     // Strip CR/LF strictly to prevent IRC command injection
     const clean = String(text || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 480);
     if (!clean) return false;
@@ -380,6 +409,7 @@ export function createTwitchChatBridge({
       running,
       connected,
       joined,
+      readOnly: anonymousReadOnly,
       channel: cleanChannel,
     }),
   };

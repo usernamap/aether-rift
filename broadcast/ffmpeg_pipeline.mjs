@@ -19,7 +19,7 @@ export const DEFAULT_STREAM_ENV_PATH = path.join(
 );
 
 export const VALID_TARGETS = Object.freeze(['local', 'youtube', 'twitch', 'dual']);
-export const YOUTUBE_RTMP_BASE = 'rtmps://a.rtmp.youtube.com/live2/';
+export const YOUTUBE_RTMP_BASE = 'rtmps://a.rtmps.youtube.com/live2/';
 export const TWITCH_RTMP_BASE = 'rtmp://live.twitch.tv/app/';
 
 /**

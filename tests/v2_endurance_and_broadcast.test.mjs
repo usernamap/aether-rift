@@ -1553,7 +1553,7 @@ describe('V2 Broadcast Studio Unit Tests (YouTube Chat, Twitch IRC, Vote Aggrega
     });
     assert.ok(ytArgs.includes('-g') && ytArgs[ytArgs.indexOf('-g') + 1] === '120');
     assert.ok(ytArgs.includes('flv'));
-    assert.ok(ytArgs.some((a) => a === `rtmps://a.rtmp.youtube.com/live2/${ytSecret}`));
+    assert.ok(ytArgs.some((a) => a === `rtmps://a.rtmps.youtube.com/live2/${ytSecret}`));
 
     // 3. twitch RTMP
     const twArgs = buildFfmpegArgs({
@@ -1595,7 +1595,7 @@ describe('V2 Broadcast Studio Unit Tests (YouTube Chat, Twitch IRC, Vote Aggrega
     const strAuto = redactedAuto.join(' ');
     assert.ok(!strAuto.includes(ytSecret), 'INV-SEC violated: auto redactFfmpegArgs leaked youtubeKey!');
     assert.ok(!strAuto.includes(twSecret), 'INV-SEC violated: auto redactFfmpegArgs leaked twitchKey!');
-    assert.ok(strAuto.includes('rtmps://a.rtmp.youtube.com/live2/<REDACTED>'));
+    assert.ok(strAuto.includes('rtmps://a.rtmps.youtube.com/live2/<REDACTED>'));
     assert.ok(strAuto.includes('rtmp://live.twitch.tv/app/<REDACTED>'));
   });
 
@@ -1646,7 +1646,7 @@ describe('V2 Broadcast Studio Unit Tests (YouTube Chat, Twitch IRC, Vote Aggrega
 
     // Valid keys with letters, digits, hyphens, underscores, and dots MUST be accepted cleanly
     const ytValidArgs = buildFfmpegArgs({ target: 'youtube', youtubeKey: validKey, resolution: '1280x720', fps: 60 });
-    assert.ok(ytValidArgs.includes(`rtmps://a.rtmp.youtube.com/live2/${validKey}`));
+    assert.ok(ytValidArgs.includes(`rtmps://a.rtmps.youtube.com/live2/${validKey}`));
 
     const twValidArgs = buildFfmpegArgs({ target: 'twitch', twitchKey: validKey, resolution: '1280x720', fps: 60 });
     assert.ok(twValidArgs.includes(`rtmp://live.twitch.tv/app/${validKey}`));
@@ -1666,5 +1666,142 @@ describe('V2 Broadcast Studio Unit Tests (YouTube Chat, Twitch IRC, Vote Aggrega
     const redacted = redactFfmpegArgs(dualValidArgs).join(' ');
     assert.ok(!redacted.includes(validKey), 'validKey with dots/hyphens must be redacted');
     assert.ok(!redacted.includes(validTwinKey), 'validTwinKey with dots/hyphens must be redacted');
+  });
+
+  it('falls back to Twitch anonymous read-only IRC (justinfan) on auth rejection so viewer votes stay active', async (t) => {
+    if (!hasTwitchChat) {
+      t.skip('broadcast/twitch_chat.mjs not present');
+      return;
+    }
+
+    const { createTwitchChatBridge } = await import(twitchChatUrl.href);
+    const sockets = [];
+    const commands = [];
+    const errors = [];
+
+    class FallbackMockSocket {
+      constructor() {
+        this.readyState = 1;
+        this.listeners = new Map();
+        this.sent = [];
+        sockets.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners.set(type, fn);
+      }
+      send(data) {
+        this.sent.push(String(data));
+      }
+      close() {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        const fn = this.listeners.get('close');
+        if (fn) fn({});
+      }
+      emit(type, payload) {
+        const fn = this.listeners.get(type);
+        if (fn) fn(payload);
+      }
+    }
+
+    const bridge = createTwitchChatBridge({
+      username: 'broadcaster1',
+      oauthToken: 'bad_token_value',
+      channel: 'broadcaster1',
+      WebSocketImpl: FallbackMockSocket,
+      reconnectDelayMs: 10,
+      onCommand: (cmd) => commands.push(cmd),
+      onError: (err) => errors.push(err.message),
+    });
+
+    bridge.start();
+    assert.equal(sockets.length, 1);
+    sockets[0].emit('open', {});
+    assert.ok(sockets[0].sent.some((l) => l.startsWith('PASS oauth:bad_token_value')));
+
+    // Simulate Twitch rejecting token
+    sockets[0].emit('message', {
+      data: ':tmi.twitch.tv NOTICE * :Login authentication failed\r\n',
+    });
+
+    // Wait briefly for the 10ms reconnect timer to spin up anonymous socket
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(sockets.length, 2, 'bridge should reconnect cleanly in anonymous read-only mode');
+    sockets[1].emit('open', {});
+    assert.ok(
+      !sockets[1].sent.some((l) => l.startsWith('PASS ')),
+      'anonymous read-only reconnect must NOT send PASS',
+    );
+    assert.ok(
+      sockets[1].sent.some((l) => /^NICK justinfan\d+/.test(l)),
+      'anonymous read-only reconnect must use justinfan nick',
+    );
+    assert.ok(sockets[1].sent.some((l) => l.startsWith('JOIN #broadcaster1')));
+    sockets[1].emit('message', { data: ':tmi.twitch.tv 001 justinfan12345 :Welcome, GLHF!\r\n' });
+
+    assert.equal(bridge.getStatus().readOnly, true);
+    assert.equal(bridge.getStatus().joined, true);
+    assert.equal(bridge.sendChat('hello'), false, 'sendChat must be suppressed in read-only mode');
+
+    // Even the broadcaster voting in their own chat must be delivered in read-only mode
+    sockets[1].emit('message', {
+      data: ':broadcaster1!broadcaster1@broadcaster1.tmi.twitch.tv PRIVMSG #broadcaster1 :!2\r\n',
+    });
+    assert.equal(commands.length, 1);
+    assert.equal(commands[0].command.kind, 'pick');
+    assert.equal(commands[0].command.index, 1);
+    assert.equal(errors.length, 1);
+    assert.ok(!errors[0].includes('bad_token_value'), 'INV-SEC: rejected token must never leak in error message');
+
+    bridge.stop();
+  });
+
+  it('backs off quietly on YouTube Data API v3 403 SERVICE_DISABLED and logs the enable URL once', async (t) => {
+    if (!hasYoutubeChat) {
+      t.skip('broadcast/youtube_chat.mjs not present');
+      return;
+    }
+
+    const { createYouTubeChatBridge } = await import(youtubeChatUrl.href);
+    const errors = [];
+    const enableUrl = 'https://console.developers.google.com/apis/api/youtube.googleapis.com/overview?project=123456';
+
+    const mockFetch = async (url) => {
+      if (String(url).includes('oauth2.googleapis.com/token')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ access_token: 'mock_access_token_xyz', expires_in: 3600 }),
+        };
+      }
+      return {
+        ok: false,
+        status: 403,
+        text: async () => JSON.stringify({
+          error: {
+            code: 403,
+            message: `YouTube Data API v3 has not been used in project 123456 before or it is disabled. Enable it by visiting ${enableUrl}`,
+          },
+        }),
+      };
+    };
+
+    const bridge = createYouTubeChatBridge({
+      clientId: 'cid',
+      clientSecret: 'csec_secret_1234',
+      refreshToken: 'rtok_secret_5678',
+      fetchImpl: mockFetch,
+      onError: (err) => errors.push(err.message),
+    });
+
+    await bridge.start();
+    // Second manual poll should remain silent (no duplicate error spam)
+    await bridge.pollOnce();
+    bridge.stop();
+
+    assert.equal(bridge.getStatus().apiDisabled, true);
+    assert.equal(errors.length, 1, 'SERVICE_DISABLED 403 must only log once instead of spamming');
+    assert.ok(errors[0].includes(enableUrl), 'error message must surface exact GCP enable URL');
+    assert.ok(!errors[0].includes('mock_access_token_xyz'), 'INV-SEC: access_token must never leak');
   });
 });
