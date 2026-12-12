@@ -537,16 +537,6 @@ function drawChronoAndDamageVignette(ctx, hudState, sim, reducedMotion) {
 
     ctx.strokeStyle = `rgba(164, 114, 255, ${(0.42 * cb).toFixed(3)})`;
     ctx.strokeRect(3 + split, 3 + split, ARENA_W - 6 - split * 2, ARENA_H - 6 - split * 2);
-
-    // Subtle time dilation readout pill at bottom center
-    const ts = sim && typeof sim.timeScale === 'number' && sim.timeScale < 0.95 ? sim.timeScale : 0.35;
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.globalAlpha = cb * 0.9;
-    ctx.font = `700 11px ${MONO_FONT}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#9ef4ff';
-    ctx.fillText(`CHRONO-SHIFT ACTIVE  //  ${ts.toFixed(2)}× TIME DILATION`, ARENA_W * 0.5, ARENA_H - 16);
     ctx.restore();
   }
 

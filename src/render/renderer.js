@@ -2777,6 +2777,26 @@ function drawPlayerAndDrones(ctx, cache, renderer, sim, clock, reducedMotion) {
   const isDashing = (player.dashTicks || 0) > 0;
   const isFlashing = (player.hitFlashTicks || 0) > 0;
   const isInvuln = (player.invulnTicks || 0) > 0;
+
+  // Blazing golden Overdrive aura when !overdrive is active!
+  if (sim.overdriveTicks > 0) {
+    ctx.save();
+    ctx.translate(player.x, player.y);
+    ctx.globalCompositeOperation = 'lighter';
+    const odPulse = reducedMotion ? 1 : 0.9 + 0.16 * Math.sin(clock * 22);
+    const odGlow = getGlowBlobSprite(cache, '#fbbf24');
+    if (odGlow) {
+      ctx.globalAlpha = 0.65;
+      const gs = r * 7.2 * odPulse;
+      ctx.drawImage(odGlow, -gs * 0.5, -gs * 0.5, gs, gs);
+    }
+    ctx.strokeStyle = 'rgba(253, 224, 71, 0.85)';
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 2.1 * odPulse, 0, TWO_PI);
+    ctx.stroke();
+    ctx.restore();
+  }
   const aegisCount = player.aegisShield || 0;
 
   const prismSyn = hasSynergy(player, 'syn_prism_annihilator');

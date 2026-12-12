@@ -100,6 +100,42 @@ const BIOME_DRONE_PROFILES = Object.freeze([
     qOffset: 0.9,
     lfoRateOffset: 0.12,
   }),
+  Object.freeze({
+    id: 'einstein_ring',
+    subHz: 38.89,
+    mainHz: 58.27,
+    fifthHz: 116.54,
+    bossHz: 77.78,
+    tensionHz: 155.56,
+    scaleRatio: 1.0594630943592953,
+    cutoffOffset: 22,
+    qOffset: 0.65,
+    lfoRateOffset: 0.08,
+  }),
+  Object.freeze({
+    id: 'crab_remnant',
+    subHz: 43.65,
+    mainHz: 65.41,
+    fifthHz: 130.81,
+    bossHz: 87.31,
+    tensionHz: 174.61,
+    scaleRatio: 1.189207115002721,
+    cutoffOffset: 42,
+    qOffset: 0.55,
+    lfoRateOffset: 0.24,
+  }),
+  Object.freeze({
+    id: 'gargantua_horizon',
+    subHz: 30.87,
+    mainHz: 46.25,
+    fifthHz: 92.5,
+    bossHz: 61.74,
+    tensionHz: 123.47,
+    scaleRatio: 0.8408964152537146,
+    cutoffOffset: 10,
+    qOffset: 1.05,
+    lfoRateOffset: -0.1,
+  }),
 ]);
 
 /**
@@ -2461,7 +2497,24 @@ export function createAudioEngine(options = {}) {
           playWaveStart(sim);
           break;
         case 'upgrade_offer':
+        case 'live_relic_offer':
           playUpgradeOffer();
+          break;
+        case 'aegis_collect':
+          playSynergyUnlock(ev, sim);
+          break;
+        case 'viewer_world_event':
+          if (ev.eventId === 'emp' || ev.eventId === 'overdrive') {
+            playSynergyUnlock(ev, sim);
+          } else if (ev.eventId === 'chrono') {
+            playChronoTransition(true);
+          } else if (ev.eventId === 'meteor') {
+            playSolarFlare(ev);
+          } else if (ev.eventId === 'surge') {
+            playBossSpawn(ev);
+          } else {
+            playUpgradeOffer();
+          }
           break;
         case 'game_over':
           playGameOver();

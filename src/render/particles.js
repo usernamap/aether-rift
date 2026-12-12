@@ -678,6 +678,24 @@ export function emitFromEvents(ps, events, reducedMotion = false, sim = null) {
           break;
         }
 
+        case 'aegis_collect': {
+          spawnRing(ps, ex, ey, 14, reducedMotion ? 90 : 195, 0.56, 7, 3.2);
+          spawnBurst(ps, ex, ey, Math.max(8, Math.round(28 * density)), 90, 360, 1.8, 3.8, 0.25, 0.65, 7, 0, 2, 0.92);
+          spawnCallout(ps, ex, ey - 18, '+1 AEGIS SHIELD', '#34d399', 1.25, 1.25);
+          break;
+        }
+
+        case 'viewer_world_event': {
+          const evId = ev.eventId || '';
+          const colIdx = evId === 'overdrive' ? 8 : evId === 'emp' ? 0 : evId === 'chrono' ? 1 : evId === 'meteor' ? 9 : evId === 'surge' ? 4 : 7;
+          const ringMax = evId === 'emp' ? 440 : 210;
+          spawnRing(ps, ex, ey, 18, reducedMotion ? 110 : ringMax, 0.68, colIdx, 3.8);
+          spawnRing(ps, ex, ey, 10, reducedMotion ? 75 : ringMax * 0.62, 0.45, 2, 2.2);
+          spawnBurst(ps, ex, ey, Math.max(10, Math.round(36 * density)), 110, 420, 2.0, 4.2, 0.28, 0.72, colIdx, 2, 0, 0.92);
+          spawnCallout(ps, ex, ey - 24, `${ev.label || 'COSMIC SURGE'}`, ev.color || '#38f9ff', 1.35, 1.45);
+          break;
+        }
+
         case 'game_over': {
           spawnRing(ps, ex, ey, 16, 260, 0.88, 3, 4.0);
           spawnBurst(ps, ex, ey, Math.max(12, Math.round(52 * density)), 100, 480, 2.0, 4.6, 0.4, 0.95, 3, 1, 2, 0.93);
