@@ -6,6 +6,8 @@ import {
   ARENA_H,
   INPUT_BITS,
   REPLAY_VERSION,
+  REPLAY_VERSION_V1,
+  DRAFT_ACTION_KINDS,
 } from '../src/engine/constants.js';
 
 import { hashStringToSeed, computeStateHash } from '../src/engine/prng.js';
@@ -13,6 +15,9 @@ import {
   createSimulation,
   stepSimulation,
   chooseUpgrade,
+  rerollUpgradeDraft,
+  banishUpgradeChoice,
+  chooseAnomaly,
 } from '../src/engine/simulation.js';
 
 import {
@@ -41,6 +46,8 @@ import {
   saveRunRecord,
   loadSettings,
   saveSettings,
+  loadLoreCodex,
+  saveLoreCodex,
 } from '../src/engine/storage.js';
 
 function createMockStorage() {
@@ -186,7 +193,7 @@ describe('Input Packing & Replay Codec', () => {
     }
   });
 
-  it('encodeReplay / decodeReplay round-trips payloads with RLE compression and rejects corrupted codes', () => {
+  it('encodeReplay / decodeReplay round-trips AR2 payloads with RLE & draft actions and rejects corrupted codes', () => {
     const recorder = new ReplayRecorder({ seed: 424242, difficulty: 'hardcore', mode: 'daily' });
 
     // Record 400 ticks with repeated runs (exercises RLE) + varied ticks
@@ -195,14 +202,17 @@ describe('Input Packing & Replay Codec', () => {
       const aimByte = i < 150 ? 128 : (i * 7) & 0xff;
       recorder.recordTick({ buttons, aimByte });
     }
+    recorder.recordDraftAction(180, DRAFT_ACTION_KINDS.ANOMALY, 1);
+    recorder.recordDraftAction(180, DRAFT_ACTION_KINDS.REROLL, 0);
     recorder.recordUpgrade(180, 2);
+    recorder.recordDraftAction(340, DRAFT_ACTION_KINDS.BANISH, 1);
     recorder.recordUpgrade(340, 0);
 
     assert.equal(recorder.getFrameCount(), 400);
     const payload = recorder.exportPayload();
     const code = encodeReplay(payload);
     assert.equal(code, recorder.toCode());
-    assert.ok(code.startsWith('AR1.'), `expected AR1. prefix, got ${code.slice(0, 8)}`);
+    assert.ok(code.startsWith('AR2.'), `expected AR2. prefix, got ${code.slice(0, 8)}`);
 
     const decoded = decodeReplay(code);
     assert.equal(decoded.version, REPLAY_VERSION);
@@ -210,6 +220,7 @@ describe('Input Packing & Replay Codec', () => {
     assert.equal(decoded.difficulty, 'hardcore');
     assert.equal(decoded.mode, 'daily');
     assert.equal(decoded.frames.length, 400);
+    assert.equal(decoded.draftActions.length, 5);
     assert.equal(decoded.upgradeChoices.length, 2);
 
     const player = new ReplayPlayer(decoded);
@@ -218,6 +229,14 @@ describe('Input Packing & Replay Codec', () => {
     assert.equal(player.getInputForTick(0).aimByte, 128);
     assert.equal(player.getUpgradeForTick(180), 2);
     assert.equal(player.getUpgradeForTick(340), 0);
+    assert.deepEqual(
+      player.getDraftActionsForTick(180).map((a) => [a.kind, a.index]),
+      [
+        [DRAFT_ACTION_KINDS.ANOMALY, 1],
+        [DRAFT_ACTION_KINDS.REROLL, 0],
+        [DRAFT_ACTION_KINDS.PICK, 2],
+      ],
+    );
     assert.equal(player.isFinished(399), false);
     assert.equal(player.isFinished(400), true);
 
@@ -228,10 +247,12 @@ describe('Input Packing & Replay Codec', () => {
       null,
       undefined,
       12345,
-      'AR2.' + code.slice(4),
+      'AR1.' + code.slice(4), // prefix mismatch vs v2 header byte
+      'AR3.' + code.slice(4),
       'BADPREFIX.' + code.slice(4),
+      'AR2.',
       'AR1.',
-      'AR1.!!!@@@###$$$',
+      'AR2.!!!@@@###$$$',
       code.slice(0, 7),
       code.slice(0, Math.floor(code.length / 2)),
       code.slice(0, code.length - 2),
@@ -249,8 +270,88 @@ describe('Input Packing & Replay Codec', () => {
     assert.throws(
       () => decodeReplay(tampered),
       Error,
-      'flipped bit in AR1 payload must be rejected by integrity verification',
+      'flipped bit in AR2 payload must be rejected by integrity verification',
     );
+  });
+
+  it('maintains full backward compatibility with AR1. encode, decode, tamper guard, and verifyReplay', () => {
+    const seed = 1337;
+    const sim = createSimulation({ seed, difficulty: 'standard', mode: 'arcade' });
+    const v1Recorder = new ReplayRecorder({
+      seed,
+      difficulty: 'standard',
+      mode: 'arcade',
+      version: REPLAY_VERSION_V1,
+    });
+    const events = [];
+
+    // Run live simulation through Wave 1 clear -> upgrade_draft (only PICK action, valid in AR1.)
+    let pickedUpgrade = false;
+    for (let i = 0; i < 4000 && sim.status !== 'game_over'; i += 1) {
+      if (sim.status === 'upgrade_draft') {
+        if (pickedUpgrade) break;
+        v1Recorder.recordUpgrade(sim.tick, 1);
+        assert.equal(chooseUpgrade(sim, 1, events), true);
+        pickedUpgrade = true;
+      } else if (sim.status === 'anomaly_event') {
+        break;
+      }
+      const input = computeDeterministicPilotInput(sim);
+      v1Recorder.recordTick(input);
+      stepSimulation(sim, input, events);
+      events.length = 0;
+      if (pickedUpgrade && sim.wave >= 2 && sim.tick > 120) {
+        // Run 45 extra ticks in Wave 2 before stopping cleanly before anomaly
+        if (sim.wavePendingSpawns.length > 0 || sim.enemies.length > 0) {
+          if (sim.tick % 45 === 0) break;
+        }
+      }
+    }
+
+    assert.equal(pickedUpgrade, true, 'pilot should clear Wave 1 and pick an upgrade for AR1. verification');
+    const liveHash = sim.stateHash || computeStateHash(sim);
+    const codeV1 = v1Recorder.toCode();
+    assert.ok(codeV1.startsWith('AR1.'), `expected AR1. prefix for v1 replay, got ${codeV1.slice(0, 8)}`);
+
+    const decodedV1 = decodeReplay(codeV1);
+    assert.equal(decodedV1.version, REPLAY_VERSION_V1);
+    assert.equal(decodedV1.seed, seed);
+    assert.equal(decodedV1.frames.length, sim.tick);
+    assert.equal(decodedV1.upgradeChoices.length, 1);
+    assert.equal(decodedV1.draftActions.length, 1);
+    assert.equal(decodedV1.draftActions[0].kind, DRAFT_ACTION_KINDS.PICK);
+
+    // Prefix mismatch (AR2. prefix wrapping v1 payload) & bit-flip tampering must fail
+    assert.throws(() => decodeReplay('AR2.' + codeV1.slice(4)), Error);
+    const flipPos = 4 + Math.floor((codeV1.length - 4) / 2);
+    const flippedV1 =
+      codeV1.slice(0, flipPos) + (codeV1[flipPos] === 'A' ? 'B' : 'A') + codeV1.slice(flipPos + 1);
+    assert.throws(() => decodeReplay(flippedV1), Error);
+
+    // AR1. strictly rejects non-PICK draft actions during encoding
+    assert.throws(
+      () =>
+        encodeReplay({
+          version: REPLAY_VERSION_V1,
+          seed: 123,
+          frames: [packInput({ buttons: 0, aimByte: 128 })],
+          draftActions: [{ tick: 0, kind: DRAFT_ACTION_KINDS.REROLL, index: 0 }],
+        }),
+      Error,
+    );
+
+    // Verify AR1. replay cleanly using the legacy 3-fn engine interface
+    const verifiedV1 = verifyReplay(
+      codeV1,
+      { createSimulation, stepSimulation, chooseUpgrade },
+      liveHash,
+    );
+    assert.equal(verifiedV1.valid, true, `AR1. verifyReplay failed: ${verifiedV1.error}`);
+    assert.equal(verifiedV1.hashMatched, true);
+    assert.equal(verifiedV1.finalHash, liveHash);
+    assert.equal(verifiedV1.score, sim.score);
+    assert.equal(verifiedV1.wave, sim.wave);
+    assert.equal(verifiedV1.ticks, sim.tick);
   });
 });
 
@@ -275,34 +376,65 @@ describe('10,000-Tick Deterministic Parity Stress Test', () => {
       const recorder = new ReplayRecorder({ seed, difficulty, mode });
       const events = [];
 
-      while (sim1.tick < maxTicksThisRun && sim1.status !== 'game_over') {
-        if (sim1.status === 'upgrade_draft') {
-          const choiceIdx = (sim1.wave + sim1.tick) % sim1.pendingUpgrades.length;
-          recorder.recordUpgrade(sim1.tick, choiceIdx);
-          const ok = chooseUpgrade(sim1, choiceIdx, events);
-          assert.equal(ok, true);
-          events.length = 0;
+      const resolveInteractiveStates = () => {
+        let guard = 0;
+        while (sim1.status === 'anomaly_event' || sim1.status === 'upgrade_draft') {
+          guard += 1;
+          assert.ok(guard < 16, 'interactive draft/anomaly loop safety guard');
+          if (sim1.status === 'anomaly_event') {
+            const choiceIdx = (sim1.wave + sim1.tick) % sim1.pendingAnomaly.choices.length;
+            recorder.recordDraftAction(sim1.tick, DRAFT_ACTION_KINDS.ANOMALY, choiceIdx);
+            assert.equal(chooseAnomaly(sim1, choiceIdx, events), true);
+            events.length = 0;
+          } else if (sim1.status === 'upgrade_draft') {
+            if (sim1.player.rerolls > 0 && sim1.wave % 3 === 1 && guard === 1) {
+              recorder.recordDraftAction(sim1.tick, DRAFT_ACTION_KINDS.REROLL, 0);
+              assert.equal(rerollUpgradeDraft(sim1, events), true);
+              events.length = 0;
+              continue;
+            }
+            if (sim1.player.banishes > 0 && sim1.wave % 3 === 2 && guard <= 2) {
+              const banishIdx = sim1.tick % sim1.pendingUpgrades.length;
+              recorder.recordDraftAction(sim1.tick, DRAFT_ACTION_KINDS.BANISH, banishIdx);
+              assert.equal(banishUpgradeChoice(sim1, banishIdx, events), true);
+              events.length = 0;
+              continue;
+            }
+            const choiceIdx = (sim1.wave + sim1.tick) % sim1.pendingUpgrades.length;
+            recorder.recordUpgrade(sim1.tick, choiceIdx);
+            assert.equal(chooseUpgrade(sim1, choiceIdx, events), true);
+            events.length = 0;
+          }
         }
+      };
+
+      while (sim1.tick < maxTicksThisRun && sim1.status !== 'game_over') {
+        resolveInteractiveStates();
+        if (sim1.status === 'game_over') break;
+
         const input = computeDeterministicPilotInput(sim1);
         recorder.recordTick(input);
         stepSimulation(sim1, input, events);
         events.length = 0;
 
-        // Resolve upgrade_draft immediately after step if we hit our tick limit so no run ends mid-draft
-        if (sim1.status === 'upgrade_draft' && sim1.tick >= maxTicksThisRun) {
-          const choiceIdx = (sim1.wave + sim1.tick) % sim1.pendingUpgrades.length;
-          recorder.recordUpgrade(sim1.tick, choiceIdx);
-          chooseUpgrade(sim1, choiceIdx, events);
-          const tailInput = computeDeterministicPilotInput(sim1);
-          recorder.recordTick(tailInput);
-          stepSimulation(sim1, tailInput, events);
-          events.length = 0;
+        // Resolve interactive states immediately after step if we hit our tick limit so no run ends mid-draft
+        if (
+          (sim1.status === 'upgrade_draft' || sim1.status === 'anomaly_event') &&
+          sim1.tick >= maxTicksThisRun
+        ) {
+          resolveInteractiveStates();
+          if (sim1.status === 'playing') {
+            const tailInput = computeDeterministicPilotInput(sim1);
+            recorder.recordTick(tailInput);
+            stepSimulation(sim1, tailInput, events);
+            events.length = 0;
+          }
         }
       }
 
       const run1Hash = sim1.stateHash || computeStateHash(sim1);
       const code = recorder.toCode();
-      assert.ok(code.startsWith('AR1.'));
+      assert.ok(code.startsWith('AR2.'), `expected AR2. code, got ${code.slice(0, 8)}`);
       assert.equal(recorder.getFrameCount(), sim1.tick);
 
       // --- RUN 2: Independent simulation driven strictly by ReplayPlayer ---
@@ -314,35 +446,54 @@ describe('10,000-Tick Deterministic Parity Stress Test', () => {
         mode: decoded.mode,
       });
 
-      while (!replayPlayer.isFinished(sim2.tick) && sim2.status !== 'game_over') {
-        if (sim2.status === 'upgrade_draft') {
-          const choiceIdx = replayPlayer.getUpgradeForTick(sim2.tick);
-          assert.notEqual(choiceIdx, null, `missing recorded upgrade at tick ${sim2.tick}`);
-          assert.notEqual(choiceIdx, undefined, `missing recorded upgrade at tick ${sim2.tick}`);
-          chooseUpgrade(sim2, choiceIdx, events);
+      const applyReplayActions = () => {
+        while (sim2.status === 'anomaly_event' || sim2.status === 'upgrade_draft') {
+          const action = replayPlayer.consumeDraftActionForTick(sim2.tick);
+          if (!action) break;
+          if (action.kind === DRAFT_ACTION_KINDS.ANOMALY) {
+            assert.equal(chooseAnomaly(sim2, action.index, events), true);
+          } else if (action.kind === DRAFT_ACTION_KINDS.REROLL) {
+            assert.equal(rerollUpgradeDraft(sim2, events), true);
+          } else if (action.kind === DRAFT_ACTION_KINDS.BANISH) {
+            assert.equal(banishUpgradeChoice(sim2, action.index, events), true);
+          } else if (action.kind === DRAFT_ACTION_KINDS.PICK) {
+            assert.equal(chooseUpgrade(sim2, action.index, events), true);
+          }
           events.length = 0;
         }
+      };
+
+      while (!replayPlayer.isFinished(sim2.tick) && sim2.status !== 'game_over') {
+        applyReplayActions();
+        if (sim2.status !== 'playing') break;
         const input = replayPlayer.getInputForTick(sim2.tick);
         stepSimulation(sim2, input, events);
         events.length = 0;
       }
-      if (sim2.status === 'upgrade_draft') {
-        const trailingChoice = replayPlayer.getUpgradeForTick(sim2.tick);
-        if (trailingChoice !== null && trailingChoice !== undefined) {
-          chooseUpgrade(sim2, trailingChoice, events);
-        }
-      }
+      applyReplayActions();
 
       const run2Hash = sim2.stateHash || computeStateHash(sim2);
 
       // --- RUN 3: Official verifyReplay(...) verification ---
-      const verified = verifyReplay(code, {
-        createSimulation,
-        stepSimulation,
-        chooseUpgrade,
-      });
+      const verified = verifyReplay(
+        code,
+        {
+          createSimulation,
+          stepSimulation,
+          chooseUpgrade,
+          rerollUpgradeDraft,
+          banishUpgradeChoice,
+          chooseAnomaly,
+        },
+        run1Hash,
+      );
 
-      assert.equal(verified.valid, true, `verifyReplay failed on run ${runIdx} (seed=${seed})`);
+      assert.equal(
+        verified.valid,
+        true,
+        `verifyReplay failed on run ${runIdx} (seed=${seed}): ${verified.error}`,
+      );
+      assert.equal(verified.hashMatched, true);
       assert.equal(run1Hash, run2Hash, `Run1 vs Run2 stateHash drift on seed=${seed}`);
       assert.equal(run1Hash, verified.finalHash, `Run1 vs verifyReplay stateHash drift on seed=${seed}`);
       assert.equal(sim1.score, sim2.score);
@@ -369,7 +520,14 @@ describe('10,000-Tick Deterministic Parity Stress Test', () => {
 });
 
 describe('Strict Replay Verification & Audit Regressions', () => {
-  const engine = { createSimulation, stepSimulation, chooseUpgrade };
+  const engine = {
+    createSimulation,
+    stepSimulation,
+    chooseUpgrade,
+    rerollUpgradeDraft,
+    banishUpgradeChoice,
+    chooseAnomaly,
+  };
 
   it('rejects trailing input frames appended after game_over (valid: false)', () => {
     const seed = 4242;
@@ -382,6 +540,10 @@ describe('Strict Replay Verification & Audit Regressions', () => {
 
     // Let idle hardcore player reach real game_over deterministically
     for (let i = 0; i < 6000 && sim.status !== 'game_over'; i += 1) {
+      if (sim.status === 'anomaly_event') {
+        recorder.recordDraftAction(sim.tick, DRAFT_ACTION_KINDS.ANOMALY, 0);
+        chooseAnomaly(sim, 0, events);
+      }
       if (sim.status === 'upgrade_draft') {
         recorder.recordUpgrade(sim.tick, 0);
         chooseUpgrade(sim, 0, events);
@@ -533,7 +695,7 @@ describe('Strict Replay Verification & Audit Regressions', () => {
     assert.equal(MAX_REPLAY_CODE_CHARS, 600 * 1024);
 
     const storage = createMockStorage();
-    const maxLenReplayCode = 'AR1.' + 'A'.repeat(MAX_REPLAY_CODE_CHARS - 4);
+    const maxLenReplayCode = 'AR2.' + 'A'.repeat(MAX_REPLAY_CODE_CHARS - 4);
     assert.equal(maxLenReplayCode.length, MAX_REPLAY_CODE_CHARS);
 
     const saved = saveRunRecord(storage, {
@@ -558,7 +720,7 @@ describe('Strict Replay Verification & Audit Regressions', () => {
     assert.equal(loaded[0].replayCode, maxLenReplayCode);
 
     // Exceeding MAX_REPLAY_CODE_CHARS by 1 char must be sanitized away
-    const oversizedCode = 'AR1.' + 'A'.repeat(MAX_REPLAY_CODE_CHARS - 3);
+    const oversizedCode = 'AR2.' + 'A'.repeat(MAX_REPLAY_CODE_CHARS - 3);
     assert.equal(oversizedCode.length, MAX_REPLAY_CODE_CHARS + 1);
     const overSaved = saveRunRecord(createMockStorage(), {
       id: 'over-max-replay-run',
@@ -609,15 +771,18 @@ describe('Daily UTC Seed & Persistent Storage', () => {
     assert.equal(typeof parsedEmpty.label, 'string');
   });
 
-  it('storage CRUD persists leaderboard (sorted desc, capped at 25), merges settings, and survives corruption', () => {
+  it('storage CRUD persists leaderboard (sorted desc, capped at 25), merges V2 settings & codex, and survives corruption', () => {
     assert.equal(STORAGE_KEYS.LEADERBOARD, 'aether_rift_leaderboard_v1');
     assert.equal(STORAGE_KEYS.SETTINGS, 'aether_rift_settings_v1');
+    assert.equal(STORAGE_KEYS.LORE_CODEX, 'aether_rift_codex_v2');
     assert.deepEqual(DEFAULT_SETTINGS, {
       muted: false,
       volume: 0.65,
       reducedMotion: false,
       showTelemetry: false,
       difficulty: 'standard',
+      agentMode: false,
+      aiOverlay: true,
     });
 
     const storage = createMockStorage();
@@ -648,14 +813,28 @@ describe('Daily UTC Seed & Persistent Storage', () => {
       assert.ok(board[i - 1].score >= board[i].score, 'leaderboard must be sorted descending by score');
     }
 
-    // Settings partial updates preserve untouched defaults
-    const updated = saveSettings(storage, { muted: true, volume: 0.35, showTelemetry: true });
+    // Settings partial updates preserve untouched defaults (including V2 agentMode & aiOverlay)
+    const updated = saveSettings(storage, {
+      muted: true,
+      volume: 0.35,
+      showTelemetry: true,
+      agentMode: true,
+      aiOverlay: false,
+    });
     assert.equal(updated.muted, true);
     assert.equal(updated.volume, 0.35);
     assert.equal(updated.showTelemetry, true);
     assert.equal(updated.reducedMotion, false);
     assert.equal(updated.difficulty, 'standard');
+    assert.equal(updated.agentMode, true);
+    assert.equal(updated.aiOverlay, false);
     assert.deepEqual(loadSettings(storage), updated);
+
+    // Lore Codex quick persistence check
+    assert.deepEqual(loadLoreCodex(storage), []);
+    const savedLore = saveLoreCodex(storage, ['lore_sector_accretion', 'lore_boss_architect', 'lore_sector_accretion']);
+    assert.deepEqual(savedLore, ['lore_sector_accretion', 'lore_boss_architect']);
+    assert.deepEqual(loadLoreCodex(storage), ['lore_sector_accretion', 'lore_boss_architect']);
 
     // Corrupted JSON & wrong-type resilience
     storage.setItem(STORAGE_KEYS.LEADERBOARD, '{corrupt json!!!');

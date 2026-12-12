@@ -1,22 +1,52 @@
 /**
- * AETHER RIFT — Application Orchestrator
+ * AETHER RIFT v2.0 — Application Orchestrator & Broadcast Studio Runtime
  * Fixed-timestep 60 Hz simulation loop, accessible native <dialog> UI,
- * deterministic replay verification/playback, persistence, Web Audio, and PWA registration.
+ * Dual-Brain AI Pilot, 3-Tier Draft (Reroll/Banish), Sector Anomalies, Rift Lore Codex,
+ * AR2./AR1. deterministic replay verification/playback, Web Audio, Broadcast Studio (?broadcast=1),
+ * Local WebSocket Bridge (?bridge=ws://...), and Headless 60 FPS Video+Audio Capture (?capture=1).
  */
 
-import { FIXED_DT, TICK_RATE, CHRONO_MAX, DIFFICULTIES } from './engine/constants.js';
+import {
+  ARENA_W,
+  ARENA_H,
+  FIXED_DT,
+  TICK_RATE,
+  CHRONO_MAX,
+  DIFFICULTIES,
+  AI_POSTURES,
+  DRAFT_ACTION_KINDS,
+} from './engine/constants.js';
 import {
   createSimulation,
   stepSimulation,
   chooseUpgrade,
+  rerollUpgradeDraft,
+  banishUpgradeChoice,
+  chooseAnomaly,
   getSimulationSummary,
 } from './engine/simulation.js';
+import {
+  getUpgradeById,
+  getTotalAscensionLevel,
+} from './engine/upgrades.js';
+import {
+  LORE_CODEX,
+  getLoreById,
+} from './engine/narrative.js';
+import {
+  createAIPilot,
+  computeAIInput,
+  decideAIDraftAction,
+  setAIPosture as setPilotPosture,
+  generateLiveCommentary,
+} from './engine/aiPilot.js';
 import {
   ReplayRecorder,
   ReplayPlayer,
   encodeReplay,
   decodeReplay,
   verifyReplay,
+  stepReplayTick,
 } from './engine/replay.js';
 import {
   getDailySeedString,
@@ -28,6 +58,8 @@ import {
   saveRunRecord,
   loadSettings,
   saveSettings,
+  loadLoreCodex,
+  saveLoreCodex,
 } from './engine/storage.js';
 import { createRenderer, resizeRenderer, renderFrame } from './render/renderer.js';
 import { createAudioEngine } from './audio/synth.js';
@@ -37,6 +69,25 @@ const MAX_FRAME_DT = 0.1;
 const MAX_STEPS_PER_FRAME = 6;
 const VALID_MODES = new Set(['arcade', 'daily', 'custom']);
 const VALID_DIFFICULTIES = new Set(Object.keys(DIFFICULTIES));
+const POSTURE_ORDER = Object.freeze([
+  AI_POSTURES.AGGRESSIVE,
+  AI_POSTURES.GRAZE_FARM,
+  AI_POSTURES.SURVIVE,
+  AI_POSTURES.BOSS_BURST,
+]);
+const POSTURE_SHORT = Object.freeze({
+  AGGRESSIVE: 'AGGRO',
+  GRAZE_FARM: 'GRAZE',
+  SURVIVE: 'SURV',
+  BOSS_BURST: 'BOSS',
+});
+const ROMAN_LOOPS = Object.freeze(['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X']);
+
+const AI_DRAFT_PREVIEW_MS = 650;
+const AI_DRAFT_COMMIT_MS = 1800;
+const BROADCAST_RESTART_SECONDS = 6;
+const MAX_FEED_ITEMS = 6;
+const MAX_CHAT_ITEMS = 5;
 
 /**
  * Safe localStorage wrapper with in-memory fallback for restricted sandboxes.
@@ -72,14 +123,6 @@ function generateRandomSeedUint32() {
   return ((Date.now() & 0xffffffff) ^ 0x9e3779b9) >>> 0;
 }
 
-function getUpgradeStackCount(upgrades, id) {
-  if (!upgrades) return 0;
-  if (upgrades instanceof Map) return Number(upgrades.get(id)) || 0;
-  if (Array.isArray(upgrades)) return upgrades.filter((item) => item === id).length;
-  if (typeof upgrades === 'object') return Number(upgrades[id]) || 0;
-  return 0;
-}
-
 function formatScore(value) {
   return Math.max(0, Math.floor(Number(value) || 0)).toLocaleString('en-US');
 }
@@ -99,8 +142,151 @@ function formatDifficultyLabel(diff) {
   return DIFFICULTIES[diff]?.label || 'Standard';
 }
 
+function formatLoopRoman(loopCount) {
+  const n = Math.max(1, Math.floor(Number(loopCount) || 1));
+  return ROMAN_LOOPS[n - 1] || String(n);
+}
+
+function normalizeBridgeWsUrl(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('ws://') || trimmed.startsWith('wss://')) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('http://')) {
+    return `ws://${trimmed.slice('http://'.length)}`;
+  }
+  if (trimmed.startsWith('https://')) {
+    return `wss://${trimmed.slice('https://'.length)}`;
+  }
+  return `ws://${trimmed}`;
+}
+
+function deriveMediaWsUrl(baseUrl) {
+  const normalized = normalizeBridgeWsUrl(baseUrl);
+  if (!normalized) return '';
+  try {
+    const parsed = new URL(normalized);
+    parsed.pathname = '/media';
+    parsed.search = '';
+    return parsed.toString();
+  } catch {
+    return normalized.replace(/\/(?:control|ws)\/?$/, '/media');
+  }
+}
+
+function parseResolutionParam(raw) {
+  if (typeof raw !== 'string') return { w: 1280, h: 720 };
+  const m = /^(\d{3,4})x(\d{3,4})$/i.exec(raw.trim());
+  if (!m) return { w: 1280, h: 720 };
+  const w = Math.max(640, Math.min(1920, Number(m[1]) || 1280));
+  const h = Math.max(360, Math.min(1080, Number(m[2]) || 720));
+  return { w, h };
+}
+
+function formatUpgradeRarityLabel(upg) {
+  const tier = Number(upg?.tier) || 1;
+  if (tier === 2 || upg?.rarity === 'SYNERGY') return 'OVERCLOCK SYNERGY';
+  if (tier === 3 || upg?.rarity === 'ASCENSION') {
+    const nextStack = Number(upg?.nextStacks) || (Number(upg?.currentStacks) || 0) + 1;
+    return `ASCENSION +${nextStack}`;
+  }
+  if (tier === 4 || upg?.rarity === 'PACT') return 'VOID PACT';
+  return String(upg?.rarity || 'COMMON').toUpperCase();
+}
+
+function formatUpgradeStackLabel(upg, playerUpgrades) {
+  const tier = Number(upg?.tier) || 1;
+  if (tier === 2) return 'SYNERGY';
+  if (tier === 3) {
+    const nextStack = Number(upg?.nextStacks) || (Number(upg?.currentStacks) || 0) + 1;
+    return `ASC +${nextStack}`;
+  }
+  if (tier === 4) return 'PACT';
+  const current =
+    typeof upg?.currentStacks === 'number'
+      ? upg.currentStacks
+      : Number(playerUpgrades?.[upg?.id]) || 0;
+  const maxStacks = Number.isFinite(upg?.maxStacks) ? upg.maxStacks : 3;
+  const next = Math.min(maxStacks, current + 1);
+  return `${next}/${maxStacks}`;
+}
+
+function getUpgradeHintText(upg) {
+  if (!upg) return null;
+  if (upg.tier === 4 && upg.riskSummary) {
+    return { text: `RISK: ${upg.riskSummary}`, isRisk: true };
+  }
+  if (upg.tier === 2 && Array.isArray(upg.requires) && upg.requires.length > 0) {
+    const reqNames = upg.requires.map((id) => getUpgradeById(id)?.name || id);
+    return { text: `FUSED FROM: ${reqNames.join(' + ')}`, isRisk: false };
+  }
+  if (upg.synergyHint) {
+    return { text: String(upg.synergyHint), isRisk: false };
+  }
+  return null;
+}
+
+function parseExternalDecisionAction(dec, sim) {
+  if (!dec || typeof dec !== 'object') return null;
+
+  let rawKind = null;
+  let rawIdx = 0;
+
+  if (dec.action && typeof dec.action === 'object') {
+    rawKind = dec.action.kind ?? dec.action.type ?? dec.action.action;
+    rawIdx = dec.action.index ?? dec.action.choiceIndex ?? 0;
+  } else if (typeof dec.action === 'string') {
+    const act = dec.action.trim().toLowerCase();
+    if (act === '1' || act === '2' || act === '3') {
+      rawKind = sim?.status === 'anomaly_event' ? 'anomaly' : 'pick';
+      rawIdx = Number(act) - 1;
+    } else if (act.startsWith('banish')) {
+      rawKind = 'banish';
+      const parts = act.split(/\s+/);
+      rawIdx = parts.length > 1 ? Math.max(0, Number(parts[1]) - 1) : (Number(dec.index) || 0);
+    } else if (act === 'reroll') {
+      rawKind = 'reroll';
+      rawIdx = 0;
+    } else if (act === 'pick' || act === 'anomaly') {
+      rawKind = act;
+      rawIdx = Number(dec.index ?? dec.choiceIndex ?? 0);
+    }
+  } else if (typeof dec.kind === 'string') {
+    rawKind = dec.kind;
+    rawIdx = Number(dec.index ?? dec.choiceIndex ?? 0);
+  }
+
+  if (!rawKind) return null;
+  const k = String(rawKind).trim().toLowerCase();
+  if (!['pick', 'reroll', 'banish', 'anomaly'].includes(k)) return null;
+  const idx = Number.isInteger(rawIdx) ? rawIdx : Math.max(0, Math.floor(Number(rawIdx) || 0));
+  return {
+    kind: k,
+    index: idx,
+    reason: String(dec.commentary || dec.reason || 'External tactical override committed.'),
+  };
+}
+
 function initApp() {
   const storage = createSafeStorage();
+  const urlParams = new URLSearchParams(window.location.search);
+
+  const isBroadcastMode =
+    urlParams.get('broadcast') === '1' || urlParams.get('broadcast') === 'true';
+  const urlAgentMode =
+    isBroadcastMode || urlParams.get('agent') === '1' || urlParams.get('agent') === 'true';
+  const isCaptureMode =
+    urlParams.get('capture') === '1' || urlParams.get('capture') === 'true';
+  const bridgeUrlParam = normalizeBridgeWsUrl(urlParams.get('bridge') || '');
+  const mediaUrlParam = normalizeBridgeWsUrl(urlParams.get('media') || '');
+  const captureFps = Math.max(15, Math.min(60, Number(urlParams.get('fps')) || 60));
+  const captureResolution = parseResolutionParam(urlParams.get('resolution') || '');
+  const urlPostureParam = (urlParams.get('posture') || '').trim().toUpperCase();
+  const urlModeParam = (urlParams.get('mode') || '').trim().toLowerCase();
+  const urlDiffParam = (urlParams.get('difficulty') || '').trim().toLowerCase();
+  const urlSeedParam = urlParams.get('seed') || '';
 
   // --- DOM References ---
   const arenaStage = document.getElementById('arena-main');
@@ -115,11 +301,15 @@ function initApp() {
   const hudScore = document.getElementById('hud-score');
   const hudWave = document.getElementById('hud-wave');
   const hudHpPips = document.getElementById('hud-hp-pips');
+  const hudAegisPips = document.getElementById('hud-aegis-pips');
   const hudHpText = document.getElementById('hud-hp-text');
   const hudChronoBar = document.getElementById('hud-chrono-bar');
   const hudChronoVal = document.getElementById('hud-chrono-val');
   const hudCombo = document.getElementById('hud-combo');
 
+  const btnToggleAi = document.getElementById('btn-toggle-ai');
+  const btnAiLabel = document.getElementById('btn-ai-label');
+  const btnOpenCodex = document.getElementById('btn-open-codex');
   const btnPause = document.getElementById('btn-pause');
   const btnOpenReplay = document.getElementById('btn-open-replay');
   const btnOpenLeaderboard = document.getElementById('btn-open-leaderboard');
@@ -127,6 +317,7 @@ function initApp() {
   const btnToggleSound = document.getElementById('btn-toggle-sound');
   const btnToggleTelemetry = document.getElementById('btn-toggle-telemetry');
 
+  const btnStartCodex = document.getElementById('btn-start-codex');
   const btnStartReplay = document.getElementById('btn-start-replay');
   const btnStartLeaderboard = document.getElementById('btn-start-leaderboard');
   const btnStartHelp = document.getElementById('btn-start-help');
@@ -143,9 +334,43 @@ function initApp() {
   const footerPwaState = document.getElementById('footer-pwa-state');
   const srAnnouncer = document.getElementById('sr-announcer');
 
+  // Broadcast Studio DOM references
+  const broadcastSidebar = document.getElementById('broadcast-sidebar');
+  const bcPilotBadge = document.getElementById('bc-pilot-badge');
+  const bcBridgeStatus = document.getElementById('bc-bridge-status');
+  const bcPosturePill = document.getElementById('bc-posture-pill');
+  const bcDangerVal = document.getElementById('bc-danger-val');
+  const bcDangerBar = document.getElementById('bc-danger-bar');
+  const bcSectorName = document.getElementById('bc-sector-name');
+  const bcLoopBadge = document.getElementById('bc-loop-badge');
+  const bcMutatorName = document.getElementById('bc-mutator-name');
+  const bcMutatorDesc = document.getElementById('bc-mutator-desc');
+  const bcSynergiesList = document.getElementById('bc-synergies-list');
+  const bcPactsList = document.getElementById('bc-pacts-list');
+  const bcAscensionsList = document.getElementById('bc-ascensions-list');
+  const bcModulesList = document.getElementById('bc-modules-list');
+  const bcFeedList = document.getElementById('bc-feed-list');
+  const bcVoteStatus = document.getElementById('bc-vote-status');
+  const bcVoteBars = document.getElementById('bc-vote-bars');
+  const bcChatList = document.getElementById('bc-chat-list');
+  const bcMarathonRun = document.getElementById('bc-marathon-run');
+  const bcMarathonBestWave = document.getElementById('bc-marathon-best-wave');
+  const bcMarathonBestScore = document.getElementById('bc-marathon-best-score');
+  const bcMarathonHash = document.getElementById('bc-marathon-hash');
+
+  const broadcastGameOverBanner = document.getElementById('broadcast-gameover-banner');
+  const bcGoRun = document.getElementById('bc-go-run');
+  const bcGoScore = document.getElementById('bc-go-score');
+  const bcGoWave = document.getElementById('bc-go-wave');
+  const bcGoKills = document.getElementById('bc-go-kills');
+  const bcGoHash = document.getElementById('bc-go-hash');
+  const bcGoCountdown = document.getElementById('bc-go-countdown');
+
   // Native <dialog> Modals
   const dialogPause = document.getElementById('dialog-pause');
   const dialogUpgrade = document.getElementById('dialog-upgrade');
+  const dialogAnomaly = document.getElementById('dialog-anomaly');
+  const dialogCodex = document.getElementById('dialog-codex');
   const dialogGameOver = document.getElementById('dialog-gameover');
   const dialogReplay = document.getElementById('dialog-replay');
   const dialogLeaderboard = document.getElementById('dialog-leaderboard');
@@ -154,6 +379,8 @@ function initApp() {
   const allDialogs = [
     dialogPause,
     dialogUpgrade,
+    dialogAnomaly,
+    dialogCodex,
     dialogGameOver,
     dialogReplay,
     dialogLeaderboard,
@@ -169,12 +396,32 @@ function initApp() {
   const settingVolumeVal = document.getElementById('setting-volume-val');
   const settingMuted = document.getElementById('setting-muted');
   const settingAutoFire = document.getElementById('setting-autofire');
+  const settingAgentMode = document.getElementById('setting-agent-mode');
+  const settingAiOverlay = document.getElementById('setting-ai-overlay');
+  const settingAiPosture = document.getElementById('setting-ai-posture');
   const settingReducedMotion = document.getElementById('setting-reduced-motion');
   const settingTelemetry = document.getElementById('setting-telemetry');
 
   // Upgrade dialog controls
   const upgradeWaveBadge = document.getElementById('upgrade-wave-badge');
+  const upgradeAiBanner = document.getElementById('upgrade-ai-banner');
+  const btnDraftReroll = document.getElementById('btn-draft-reroll');
+  const draftRerollCount = document.getElementById('draft-reroll-count');
+  const draftBanishStatus = document.getElementById('draft-banish-status');
   const upgradeCardsContainer = document.getElementById('upgrade-cards');
+
+  // Anomaly dialog controls
+  const anomalyTitle = document.getElementById('anomaly-title');
+  const anomalyWaveBadge = document.getElementById('anomaly-wave-badge');
+  const anomalySpeaker = document.getElementById('anomaly-speaker');
+  const anomalyText = document.getElementById('anomaly-text');
+  const anomalyAiBanner = document.getElementById('anomaly-ai-banner');
+  const anomalyChoicesContainer = document.getElementById('anomaly-choices');
+
+  // Codex dialog controls
+  const codexProgressBadge = document.getElementById('codex-progress-badge');
+  const codexFilterBtns = Array.from(document.querySelectorAll('[data-codex-filter]'));
+  const codexList = document.getElementById('codex-list');
 
   // Game over dialog controls
   const goRecordBadge = document.getElementById('go-record-badge');
@@ -216,6 +463,8 @@ function initApp() {
   const renderer = createRenderer(canvas);
   const audio = createAudioEngine();
   let settings = loadSettings(storage);
+  let unlockedLoreSet = new Set(loadLoreCodex(storage));
+  let codexCategoryFilter = 'ALL';
 
   const systemReducedMotionQuery =
     typeof window.matchMedia === 'function'
@@ -226,8 +475,57 @@ function initApp() {
     return Boolean(settings.reducedMotion || systemReducedMotionQuery?.matches);
   }
 
+  // --- Dual-Brain AI Pilot State ---
+  let aiEnabled = Boolean(urlAgentMode || settings.agentMode);
+  const initialPosture = POSTURE_ORDER.includes(urlPostureParam)
+    ? urlPostureParam
+    : AI_POSTURES.AGGRESSIVE;
+  const aiPilot = createAIPilot({ posture: initialPosture, personality: 'TRYHARD' });
+  let lastAITelemetry = null;
+  let externalPostureLockUntil = 0;
+  let lastAutoPostureTick = 0;
+
+  let aiDraftPreviewTimer = null;
+  let aiDraftCommitTimer = null;
+  let aiPendingExternalDecision = null;
+  let aiPlannedDraftDecision = null;
+
+  // --- Broadcast Studio State ---
+  const marathonStats = {
+    runNumber: 0,
+    bestWave: 1,
+    bestScore: 0,
+    lastHash: '00000000',
+  };
+  let broadcastRestartInterval = null;
+  let broadcastRestartRemaining = 0;
+  const tacticalFeed = [];
+  const liveChatItems = [];
+  let activeVoteState = {
+    votes: null,
+    secondsLeft: 0,
+    updatedAt: 0,
+  };
+
+  // Bridge WebSocket State
+  let bridgeWs = null;
+  let bridgeConnected = false;
+  let bridgeReconnectTimer = null;
+  let bridgeReconnectDelayMs = 2000;
+  let lastBridgeSnapshotMs = 0;
+
+  // Zero-Driver Headless Video+Audio Capture State
+  let captureCanvas = null;
+  let captureCtx = null;
+  let captureMediaRecorder = null;
+  let captureMediaWs = null;
+  let captureCombinedStream = null;
+  let captureActive = false;
+  let captureMimeType = '';
+  let captureTargetUrl = '';
+
   // --- Application State ---
-  /** @type {'title'|'playing'|'paused'|'upgrade_draft'|'game_over'|'replay'} */
+  /** @type {'title'|'playing'|'paused'|'upgrade_draft'|'anomaly_event'|'game_over'|'replay'} */
   let appPhase = 'title';
   let pausedByInfoDialog = false;
 
@@ -239,8 +537,10 @@ function initApp() {
   });
   let recorder = null;
   let currentRunConfig = {
-    mode: 'arcade',
-    difficulty: VALID_DIFFICULTIES.has(settings.difficulty) ? settings.difficulty : 'standard',
+    mode: VALID_MODES.has(urlModeParam) ? urlModeParam : 'arcade',
+    difficulty: VALID_DIFFICULTIES.has(urlDiffParam)
+      ? urlDiffParam
+      : (VALID_DIFFICULTIES.has(settings.difficulty) ? settings.difficulty : 'standard'),
     seed: 1337,
     seedLabel: '1337',
   };
@@ -255,15 +555,24 @@ function initApp() {
   let replayFinished = false;
   let replayExpectedVerify = null;
   let replayExpectedHash = null;
-  let replayExpectedMatched = null; // null | true | false
-  let replayLiveVerified = null; // null | true | false
+  let replayExpectedMatched = null;
+  let replayLiveVerified = null;
   let replayFrameIndex = 0;
-  let replayConsumedUpgradeTicks = new Set();
   let replayHadError = false;
+
+  const replayEngineApi = {
+    createSimulation,
+    stepSimulation,
+    chooseUpgrade,
+    rerollUpgradeDraft,
+    banishUpgradeChoice,
+    chooseAnomaly,
+  };
 
   // Timing & Perf Telemetry
   let accumulator = 0;
   let lastFrameTime = performance.now();
+  let lastTickLoopWallMs = performance.now();
   let fpsEma = 60;
   const perfStats = {
     fps: 60,
@@ -284,12 +593,13 @@ function initApp() {
     spatialCells: 0,
   };
 
-  // Dirty-checked HUD cache to avoid redundant DOM writes at 60 FPS
+  // Dirty-checked HUD & Broadcast Sidebar caches
   const hudCache = {
     score: '',
     wave: '',
     hp: -1,
     maxHp: -1,
+    aegis: -1,
     chronoPct: -1,
     chronoActive: null,
     combo: '',
@@ -297,14 +607,23 @@ function initApp() {
     replayProgress: '',
   };
 
-  // Pending events triggered outside simulation step (e.g., upgrade pick)
+  const bcCache = {
+    posture: '',
+    dangerPct: -1,
+    sectorKey: '',
+    mutatorKey: '',
+    buildSig: '',
+    marathonSig: '',
+    bridgeState: '',
+  };
+
   const pendingEvents = [];
+  let focusedDraftIndex = 0;
 
   // --- Screen Reader Announcer ---
   let lastAnnouncement = '';
   function announce(message) {
     if (!srAnnouncer || !message) return;
-    // Note: Keep live region outside inert dialogs and announce before showModal().
     if (message === lastAnnouncement) {
       srAnnouncer.textContent = '';
       queueMicrotask(() => {
@@ -316,7 +635,259 @@ function initApp() {
     lastAnnouncement = message;
   }
 
-  // --- Settings Synchronization ---
+  function isAIOverlayActive() {
+    return Boolean(aiEnabled && (isBroadcastMode || settings.aiOverlay !== false));
+  }
+
+  // --- Broadcast Feed & Chat Helpers ---
+  function pushTacticalFeed(text, kind = 'info') {
+    if (!text) return;
+    const clean = String(text).trim().slice(0, 140);
+    if (!clean) return;
+    if (tacticalFeed.length > 0 && tacticalFeed[0].text === clean) return;
+    tacticalFeed.unshift({ text: clean, kind, ts: Date.now() });
+    if (tacticalFeed.length > MAX_FEED_ITEMS) {
+      tacticalFeed.length = MAX_FEED_ITEMS;
+    }
+    renderBroadcastFeed();
+  }
+
+  function renderBroadcastFeed() {
+    if (!bcFeedList) return;
+    bcFeedList.replaceChildren();
+    if (tacticalFeed.length === 0) {
+      const li = document.createElement('li');
+      li.className = 'bc-feed-item';
+      li.textContent = 'Dual-Brain AI initialized. Scanning sector vectors…';
+      bcFeedList.appendChild(li);
+      return;
+    }
+    for (let i = 0; i < tacticalFeed.length; i += 1) {
+      const item = tacticalFeed[i];
+      const li = document.createElement('li');
+      li.className = 'bc-feed-item';
+      li.dataset.kind = item.kind;
+      li.textContent = item.text;
+      bcFeedList.appendChild(li);
+    }
+  }
+
+  function renderVoteBars() {
+    if (!bcVoteBars || !bcVoteStatus) return;
+    const votes = activeVoteState.votes;
+    if (!votes || typeof votes !== 'object' || Object.keys(votes).length === 0) {
+      bcVoteBars.hidden = true;
+      bcVoteBars.replaceChildren();
+      bcVoteStatus.textContent = 'LIVE COMMANDS';
+      return;
+    }
+
+    const entries = Object.entries(votes)
+      .map(([k, v]) => [String(k).slice(0, 12), Math.max(0, Number(v) || 0)])
+      .filter(([, v]) => v > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4);
+
+    if (entries.length === 0) {
+      bcVoteBars.hidden = true;
+      bcVoteBars.replaceChildren();
+      bcVoteStatus.textContent = 'LIVE COMMANDS';
+      return;
+    }
+
+    const total = entries.reduce((acc, [, v]) => acc + v, 0) || 1;
+    bcVoteBars.hidden = false;
+    bcVoteBars.replaceChildren();
+
+    if (activeVoteState.secondsLeft > 0) {
+      bcVoteStatus.textContent = `VOTE · ${activeVoteState.secondsLeft.toFixed(1)}s`;
+    } else {
+      bcVoteStatus.textContent = `VOTES (${total})`;
+    }
+
+    for (let i = 0; i < entries.length; i += 1) {
+      const [label, count] = entries[i];
+      const pct = Math.round((count / total) * 100);
+      const row = document.createElement('div');
+      row.className = 'bc-vote-row';
+
+      const lbl = document.createElement('span');
+      lbl.textContent = label;
+
+      const track = document.createElement('div');
+      track.className = 'bc-vote-track';
+      const fill = document.createElement('div');
+      fill.className = 'bc-vote-fill';
+      fill.style.inlineSize = `${pct}%`;
+      track.appendChild(fill);
+
+      const cnt = document.createElement('span');
+      cnt.textContent = String(count);
+
+      row.append(lbl, track, cnt);
+      bcVoteBars.appendChild(row);
+    }
+  }
+
+  function renderBroadcastChat() {
+    if (!bcChatList) return;
+    bcChatList.replaceChildren();
+    if (liveChatItems.length === 0) {
+      const li = document.createElement('li');
+      li.className = 'bc-chat-item';
+      const span = document.createElement('span');
+      span.className = 'bc-chat-text';
+      span.textContent = 'Awaiting YouTube / Twitch chat commands…';
+      li.appendChild(span);
+      bcChatList.appendChild(li);
+      return;
+    }
+    for (let i = 0; i < liveChatItems.length; i += 1) {
+      const msg = liveChatItems[i];
+      const li = document.createElement('li');
+      li.className = 'bc-chat-item';
+
+      const plat = document.createElement('span');
+      plat.className = 'bc-chat-platform';
+      const isYt = msg.platform === 'youtube';
+      plat.dataset.platform = isYt ? 'youtube' : 'twitch';
+      plat.textContent = isYt ? 'YT' : 'TTV';
+
+      const user = document.createElement('span');
+      user.className = 'bc-chat-user';
+      user.textContent = `${msg.user}:`;
+
+      const txt = document.createElement('span');
+      txt.className = 'bc-chat-text';
+      txt.textContent = msg.text;
+
+      li.append(plat, user, txt);
+      bcChatList.appendChild(li);
+    }
+  }
+
+  function pushChatOverlay(msg) {
+    if (!msg || typeof msg !== 'object') return false;
+    if (msg.votes && typeof msg.votes === 'object') {
+      activeVoteState.votes = msg.votes;
+      activeVoteState.secondsLeft = Math.max(0, Number(msg.voteSecondsLeft) || 0);
+      activeVoteState.updatedAt = Date.now();
+      renderVoteBars();
+    }
+    const text = typeof msg.text === 'string' ? msg.text.trim().slice(0, 120) : '';
+    const user = typeof msg.user === 'string' ? msg.user.trim().slice(0, 28) : '';
+    if (text) {
+      const platform = String(msg.platform || 'twitch').toLowerCase() === 'youtube' ? 'youtube' : 'twitch';
+      liveChatItems.unshift({
+        platform,
+        user: user || 'Viewer',
+        text,
+        ts: Date.now(),
+      });
+      if (liveChatItems.length > MAX_CHAT_ITEMS) {
+        liveChatItems.length = MAX_CHAT_ITEMS;
+      }
+      renderBroadcastChat();
+    }
+    return true;
+  }
+
+  // --- Lore Codex Persistence & Rendering ---
+  function syncLoreUnlocksFromSim(sim, events) {
+    let changed = false;
+    if (Array.isArray(events)) {
+      for (let i = 0; i < events.length; i += 1) {
+        const ev = events[i];
+        if (ev && ev.type === 'lore_unlock' && ev.id && !unlockedLoreSet.has(ev.id)) {
+          unlockedLoreSet.add(ev.id);
+          changed = true;
+          const entry = getLoreById(ev.id);
+          const title = entry ? entry.title : ev.title || ev.id;
+          pushTacticalFeed(`CODEX UNLOCKED: ${title}`, 'synergy');
+          announce(`Lore Codex unlocked: ${title}.`);
+        }
+      }
+    }
+    if (sim && Array.isArray(sim.unlockedLoreIds)) {
+      for (let i = 0; i < sim.unlockedLoreIds.length; i += 1) {
+        const id = sim.unlockedLoreIds[i];
+        if (id && !unlockedLoreSet.has(id)) {
+          unlockedLoreSet.add(id);
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      const persisted = saveLoreCodex(storage, Array.from(unlockedLoreSet));
+      unlockedLoreSet = new Set(persisted);
+      if (dialogCodex && dialogCodex.open) {
+        renderLoreCodex();
+      }
+    }
+  }
+
+  function renderLoreCodex() {
+    if (!codexList || !codexProgressBadge) return;
+    const total = LORE_CODEX.length;
+    let unlockedCount = 0;
+    for (let i = 0; i < total; i += 1) {
+      if (unlockedLoreSet.has(LORE_CODEX[i].id)) unlockedCount += 1;
+    }
+    codexProgressBadge.textContent = `Unlocked ${unlockedCount} / ${total}`;
+
+    codexList.replaceChildren();
+    for (let i = 0; i < total; i += 1) {
+      const entry = LORE_CODEX[i];
+      if (codexCategoryFilter !== 'ALL' && entry.category !== codexCategoryFilter) {
+        continue;
+      }
+      const isUnlocked = unlockedLoreSet.has(entry.id);
+      const card = document.createElement('article');
+      card.className = 'codex-entry';
+      card.dataset.unlocked = isUnlocked ? 'true' : 'false';
+
+      const head = document.createElement('div');
+      head.className = 'codex-entry-head';
+
+      const cat = document.createElement('span');
+      cat.className = 'codex-cat';
+      cat.textContent = entry.category;
+
+      const state = document.createElement('span');
+      state.className = 'codex-state';
+      state.textContent = isUnlocked ? 'DECRYPTED' : 'ENCRYPTED';
+
+      head.append(cat, state);
+
+      const title = document.createElement('h2');
+      title.className = 'codex-entry-title';
+      title.textContent = isUnlocked ? entry.title : `${entry.title.slice(0, 4)} · [ENCRYPTED SIGNAL]`;
+
+      const text = document.createElement('p');
+      text.className = 'codex-entry-text';
+      text.textContent = isUnlocked
+        ? entry.text
+        : 'Encounter this sector, apex boss, overclock synergy, or rift anomaly during a run to decrypt telemetry.';
+
+      card.append(head, title, text);
+      codexList.appendChild(card);
+    }
+  }
+
+  // --- Settings & AI Controls Synchronization ---
+  function syncAiButtonUI() {
+    if (!btnToggleAi || !btnAiLabel) return;
+    btnToggleAi.setAttribute('aria-pressed', aiEnabled ? 'true' : 'false');
+    const shortP = POSTURE_SHORT[aiPilot.posture] || 'AGGRO';
+    btnAiLabel.textContent = aiEnabled ? `AI·${shortP}` : 'AI';
+    if (settingAgentMode) settingAgentMode.checked = aiEnabled;
+    if (settingAiPosture) settingAiPosture.value = aiPilot.posture;
+    const pilotRadio = launchForm.querySelector(
+      `input[name="run-pilot"][value="${aiEnabled ? 'ai' : 'human'}"]`
+    );
+    if (pilotRadio) pilotRadio.checked = true;
+  }
+
   function applySettingsToRuntime() {
     audio.setMuted(Boolean(settings.muted));
     audio.setVolume(typeof settings.volume === 'number' ? settings.volume : 0.65);
@@ -332,11 +903,14 @@ function initApp() {
     settingMuted.checked = Boolean(settings.muted);
     settingReducedMotion.checked = Boolean(settings.reducedMotion);
     settingTelemetry.checked = Boolean(settings.showTelemetry);
+    if (settingAiOverlay) settingAiOverlay.checked = settings.aiOverlay !== false;
 
     const diffRadio = launchForm.querySelector(
       `input[name="run-difficulty"][value="${settings.difficulty}"]`
     );
     if (diffRadio) diffRadio.checked = true;
+
+    syncAiButtonUI();
   }
 
   function updateSettings(partial) {
@@ -347,6 +921,81 @@ function initApp() {
   function syncAutoFireIndicators(isAutoFire) {
     settingAutoFire.checked = isAutoFire;
     footerAutoFireState.textContent = isAutoFire ? 'Auto-Fire: On (F)' : 'Auto-Fire: Off (F)';
+  }
+
+  function clearAIDraftTimers() {
+    if (aiDraftPreviewTimer !== null) {
+      window.clearTimeout(aiDraftPreviewTimer);
+      aiDraftPreviewTimer = null;
+    }
+    if (aiDraftCommitTimer !== null) {
+      window.clearTimeout(aiDraftCommitTimer);
+      aiDraftCommitTimer = null;
+    }
+    aiPlannedDraftDecision = null;
+  }
+
+  function clearBroadcastRestartTimer() {
+    if (broadcastRestartInterval !== null) {
+      window.clearInterval(broadcastRestartInterval);
+      broadcastRestartInterval = null;
+    }
+    broadcastRestartRemaining = 0;
+    if (broadcastGameOverBanner) {
+      broadcastGameOverBanner.hidden = true;
+    }
+  }
+
+  function setAIPilot(enabled) {
+    const next = Boolean(enabled);
+    aiEnabled = next;
+    if (!isBroadcastMode) {
+      updateSettings({ agentMode: next });
+    } else {
+      syncAiButtonUI();
+    }
+
+    if (appPhase === 'playing') {
+      inputController.setEnabled(!aiEnabled && !pausedByInfoDialog);
+    }
+
+    if (!aiEnabled) {
+      clearAIDraftTimers();
+      lastAITelemetry = null;
+      if (upgradeAiBanner) upgradeAiBanner.hidden = true;
+      if (anomalyAiBanner) anomalyAiBanner.hidden = true;
+    } else if (appPhase === 'upgrade_draft' && activeSim?.status === 'upgrade_draft') {
+      scheduleAIDraftTurn();
+    } else if (appPhase === 'anomaly_event' && activeSim?.status === 'anomaly_event') {
+      scheduleAIDraftTurn();
+    }
+
+    syncHudActionAvailability();
+    pushTacticalFeed(
+      aiEnabled ? `Dual-Brain AI ENGAGED (${aiPilot.posture}).` : 'Manual Human Pilot control restored.',
+      'info'
+    );
+    announce(aiEnabled ? `AI Autopilot enabled in ${aiPilot.posture} posture.` : 'Human pilot control enabled.');
+    return aiEnabled;
+  }
+
+  function setAIPosture(posture, reason = '', lockMs = 0) {
+    const updated = setPilotPosture(aiPilot, posture, reason);
+    if (!updated) return null;
+    if (lockMs > 0) {
+      externalPostureLockUntil = Date.now() + lockMs;
+    }
+    syncAiButtonUI();
+    pushTacticalFeed(`POSTURE -> ${aiPilot.posture}: ${aiPilot.postureReason}`, 'info');
+    return aiPilot.posture;
+  }
+
+  function cycleAIPosture() {
+    if (!aiEnabled) return;
+    const idx = POSTURE_ORDER.indexOf(aiPilot.posture);
+    const next = POSTURE_ORDER[(idx + 1) % POSTURE_ORDER.length];
+    setAIPosture(next, '', 15000);
+    announce(`AI posture shifted to ${next}.`);
   }
 
   // --- Input Controller ---
@@ -364,6 +1013,16 @@ function initApp() {
     onAutoFireChange: (enabled) => {
       syncAutoFireIndicators(enabled);
       announce(enabled ? 'Auto-fire enabled.' : 'Auto-fire disabled.');
+    },
+    onAIToggle: () => {
+      if (appPhase === 'playing' || appPhase === 'title') {
+        setAIPilot(!aiEnabled);
+      }
+    },
+    onCyclePosture: () => {
+      if (aiEnabled && appPhase === 'playing') {
+        cycleAIPosture();
+      }
     },
     onFirstGesture: () => {
       audio.unlock();
@@ -424,13 +1083,18 @@ function initApp() {
   function syncHudActionAvailability() {
     const canPause = appPhase === 'playing' || appPhase === 'paused';
     btnPause.disabled = !canPause;
-    touchControlsEl.hidden = appPhase !== 'playing';
+    touchControlsEl.hidden = appPhase !== 'playing' || aiEnabled || isBroadcastMode;
   }
 
   function updateSeedBadge(mode, label, isReplayMode = false) {
     if (isReplayMode) {
       hudSeedBadge.textContent = `REPLAY · ${label}`;
       hudSeedBadge.dataset.mode = 'replay';
+      return;
+    }
+    if (isBroadcastMode) {
+      hudSeedBadge.textContent = `LIVE #${marathonStats.runNumber || 1} · ${label}`;
+      hudSeedBadge.dataset.mode = 'broadcast';
       return;
     }
     if (mode === 'daily') {
@@ -445,7 +1109,7 @@ function initApp() {
     }
   }
 
-  // --- HUD Synchronization ---
+  // --- HUD & Broadcast Cockpit Synchronization ---
   function syncHud(sim) {
     if (!sim) return;
 
@@ -455,8 +1119,11 @@ function initApp() {
       hudCache.score = scoreStr;
     }
 
+    const loopSuffix = (sim.loopCount || 1) >= 2 ? ` L${sim.loopCount}` : '';
     const waveStr =
-      sim.boss && sim.boss.hp > 0 ? `W${sim.wave} BOSS P${sim.boss.phase || 1}` : `W${sim.wave}`;
+      sim.boss && sim.boss.hp > 0
+        ? `W${sim.wave}${loopSuffix} P${sim.boss.phase || 1}`
+        : `W${sim.wave}${loopSuffix}`;
     if (waveStr !== hudCache.wave) {
       hudWave.textContent = waveStr;
       hudCache.wave = waveStr;
@@ -464,23 +1131,37 @@ function initApp() {
 
     const hp = Math.max(0, Math.floor(sim.player?.hp ?? 0));
     const maxHp = Math.max(1, Math.floor(sim.player?.maxHp ?? 5));
-    if (hp !== hudCache.hp || maxHp !== hudCache.maxHp) {
-      hudHpText.textContent = `${hp}/${maxHp}`;
+    const aegis = Math.max(0, Math.floor(sim.player?.aegisShield ?? 0));
+    if (hp !== hudCache.hp || maxHp !== hudCache.maxHp || aegis !== hudCache.aegis) {
+      hudHpText.textContent = aegis > 0 ? `${hp}/${maxHp}+${aegis}` : `${hp}/${maxHp}`;
       hudHpPips.replaceChildren();
-      const isLow = hp <= 1;
-      for (let i = 0; i < maxHp; i++) {
+      const isLow = hp <= 1 && aegis <= 0;
+      for (let i = 0; i < maxHp; i += 1) {
         const pip = document.createElement('span');
         pip.className = 'hp-pip';
         pip.dataset.filled = i < hp ? 'true' : 'false';
         pip.dataset.low = isLow ? 'true' : 'false';
         hudHpPips.appendChild(pip);
       }
+
+      if (hudAegisPips) {
+        hudAegisPips.replaceChildren();
+        const cappedAegis = Math.min(6, aegis);
+        for (let i = 0; i < cappedAegis; i += 1) {
+          const ap = document.createElement('span');
+          ap.className = 'aegis-pip';
+          hudAegisPips.appendChild(ap);
+        }
+      }
+
       hudCache.hp = hp;
       hudCache.maxHp = maxHp;
+      hudCache.aegis = aegis;
     }
 
-    const chrono = Math.max(0, Math.min(CHRONO_MAX, Number(sim.player?.chrono) || 0));
-    const chronoPct = Math.round((chrono / CHRONO_MAX) * 100);
+    const chronoMax = Math.max(1, Number(sim.player?.chronoMax) || CHRONO_MAX);
+    const chrono = Math.max(0, Math.min(chronoMax, Number(sim.player?.chrono) || 0));
+    const chronoPct = Math.round((chrono / chronoMax) * 100);
     const chronoActive = Boolean(sim.player?.chronoActive);
     if (chronoPct !== hudCache.chronoPct || chronoActive !== hudCache.chronoActive) {
       hudChronoBar.value = chronoPct;
@@ -499,6 +1180,853 @@ function initApp() {
       hudCache.combo = comboStr;
       hudCache.comboHot = comboHot;
     }
+
+    if (isBroadcastMode) {
+      syncBroadcastSidebar(sim);
+    }
+  }
+
+  function renderChipList(container, items, chipClass) {
+    if (!container) return;
+    container.replaceChildren();
+    for (let i = 0; i < items.length; i += 1) {
+      const chip = document.createElement('span');
+      chip.className = `bc-chip ${chipClass}`;
+      chip.textContent = items[i];
+      container.appendChild(chip);
+    }
+  }
+
+  function syncBroadcastSidebar(sim) {
+    if (!broadcastSidebar || broadcastSidebar.hidden || !sim) return;
+
+    const bridgeState = bridgeConnected ? 'connected' : 'autonomous';
+    if (bridgeState !== bcCache.bridgeState) {
+      bcBridgeStatus.dataset.state = bridgeState;
+      bcBridgeStatus.textContent = bridgeConnected ? 'BRIDGE LIVE' : 'AUTONOMOUS';
+      bcCache.bridgeState = bridgeState;
+    }
+
+    if (bcPilotBadge) {
+      bcPilotBadge.textContent = aiEnabled ? 'DUAL-BRAIN AI · 60Hz' : 'HUMAN PILOT · LIVE';
+    }
+
+    const posture = aiPilot.posture;
+    if (posture !== bcCache.posture) {
+      bcPosturePill.textContent = posture;
+      bcPosturePill.dataset.posture = posture;
+      bcCache.posture = posture;
+    }
+
+    const dangerPct = Math.round(
+      Math.max(0, Math.min(1, Number(lastAITelemetry?.dangerLevel) || 0)) * 100
+    );
+    if (dangerPct !== bcCache.dangerPct) {
+      bcDangerVal.textContent = `${dangerPct}%`;
+      bcDangerBar.value = dangerPct;
+      bcCache.dangerPct = dangerPct;
+    }
+
+    const biomeName = sim.biome?.name || 'ACCRETION RIM';
+    const loopNum = sim.loopCount || 1;
+    const sectorKey = `${biomeName}|${loopNum}`;
+    if (sectorKey !== bcCache.sectorKey) {
+      bcSectorName.textContent = biomeName;
+      bcLoopBadge.textContent = `LOOP ${formatLoopRoman(loopNum)}`;
+      bcCache.sectorKey = sectorKey;
+    }
+
+    const mut = sim.activeMutator;
+    const mutKey = mut ? mut.id : 'none';
+    if (mutKey !== bcCache.mutatorKey) {
+      bcMutatorName.textContent = mut ? mut.name : 'STANDARD GRAVITY';
+      bcMutatorDesc.textContent = mut ? mut.description : 'Baseline orbital stability.';
+      bcCache.mutatorKey = mutKey;
+    }
+
+    // Live Build Tree (dirty-checked by concise signature)
+    const p = sim.player || {};
+    const syns = Array.isArray(p.synergies) ? p.synergies : [];
+    const pacts = Array.isArray(p.pacts) ? p.pacts : [];
+    const ascObj = p.ascensions && typeof p.ascensions === 'object' ? p.ascensions : {};
+    const upgObj = p.upgrades && typeof p.upgrades === 'object' ? p.upgrades : {};
+
+    const buildSig = `${syns.join(',')}|${pacts.join(',')}|${JSON.stringify(ascObj)}|${JSON.stringify(upgObj)}`;
+    if (buildSig !== bcCache.buildSig) {
+      renderChipList(
+        bcSynergiesList,
+        syns.map((id) => `★ ${getUpgradeById(id)?.name || id}`),
+        'bc-chip-synergy'
+      );
+      renderChipList(
+        bcPactsList,
+        pacts.map((id) => `☠ ${getUpgradeById(id)?.name || id}`),
+        'bc-chip-pact'
+      );
+      renderChipList(
+        bcAscensionsList,
+        Object.entries(ascObj)
+          .filter(([, v]) => v > 0)
+          .map(([id, v]) => `${getUpgradeById(id)?.name || id} +${v}`),
+        'bc-chip-ascension'
+      );
+
+      const topMods = Object.entries(upgObj)
+        .filter(([, v]) => v > 0)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 6)
+        .map(([id, v]) => {
+          const def = getUpgradeById(id);
+          const max = def && Number.isFinite(def.maxStacks) ? def.maxStacks : 3;
+          return `${def?.name || id} ${v}/${max}`;
+        });
+      renderChipList(
+        bcModulesList,
+        topMods.length > 0 ? topMods : ['No modules installed yet'],
+        'bc-chip-module'
+      );
+
+      bcCache.buildSig = buildSig;
+    }
+
+    // Marathon Footer
+    const liveWave = Math.max(marathonStats.bestWave, sim.wave || 1);
+    const liveScore = Math.max(marathonStats.bestScore, Math.floor(sim.score || 0));
+    const hashStr = String(sim.stateHash || marathonStats.lastHash || '00000000').slice(0, 8);
+    const marathonSig = `${marathonStats.runNumber}|${liveWave}|${liveScore}|${hashStr}`;
+    if (marathonSig !== bcCache.marathonSig) {
+      bcMarathonRun.textContent = `RUN #${Math.max(1, marathonStats.runNumber)}`;
+      bcMarathonBestWave.textContent = `BEST W${liveWave}`;
+      bcMarathonBestScore.textContent = `BEST ${formatScore(liveScore)}`;
+      bcMarathonHash.textContent = hashStr;
+      bcCache.marathonSig = marathonSig;
+    }
+  }
+
+  // --- Broadcast Snapshot & Telemetry API ---
+  function getAITelemetry() {
+    return {
+      enabled: aiEnabled,
+      posture: aiPilot.posture,
+      postureReason: aiPilot.postureReason,
+      personality: aiPilot.personality,
+      telemetry: lastAITelemetry ? { ...lastAITelemetry } : null,
+    };
+  }
+
+  function getBroadcastSnapshot() {
+    const sim = activeSim || previewSim;
+    const p = sim?.player || {};
+    return {
+      ts: Date.now(),
+      broadcastMode: isBroadcastMode,
+      appPhase,
+      runNumber: marathonStats.runNumber,
+      bestWave: marathonStats.bestWave,
+      bestScore: marathonStats.bestScore,
+      tick: sim?.tick || 0,
+      wave: sim?.wave || 1,
+      loopCount: sim?.loopCount || 1,
+      biome: sim?.biome ? { id: sim.biome.id, name: sim.biome.name, hazard: sim.biome.hazard } : null,
+      mutator: sim?.activeMutator ? { id: sim.activeMutator.id, name: sim.activeMutator.name } : null,
+      score: Math.floor(sim?.score || 0),
+      kills: sim?.kills || 0,
+      status: sim?.status || 'idle',
+      stateHash: sim?.stateHash || '00000000',
+      seed: sim?.seed || currentRunConfig.seed,
+      difficulty: sim?.difficulty || currentRunConfig.difficulty,
+      rerolls: p.rerolls || 0,
+      banishes: p.banishes || 0,
+      player: {
+        hp: p.hp || 0,
+        maxHp: p.maxHp || 5,
+        aegisShield: p.aegisShield || 0,
+        chrono: Math.round(p.chrono || 0),
+        chronoMax: Math.round(p.chronoMax || CHRONO_MAX),
+        combo: p.combo || 0,
+        rerolls: p.rerolls || 0,
+        banishes: p.banishes || 0,
+        synergies: Array.isArray(p.synergies) ? p.synergies.slice() : [],
+        pacts: Array.isArray(p.pacts) ? p.pacts.slice() : [],
+        ascensionLevel: getTotalAscensionLevel(p),
+        upgrades: p.upgrades ? { ...p.upgrades } : {},
+      },
+      boss: sim?.boss && !sim.boss.dead
+        ? {
+            id: sim.boss.bossId || sim.boss.id,
+            name: sim.boss.name,
+            hp: Math.round(sim.boss.hp),
+            maxHp: Math.round(sim.boss.maxHp),
+            phase: sim.boss.phase || 1,
+          }
+        : null,
+      pendingUpgrades: Array.isArray(sim?.pendingUpgrades)
+        ? sim.pendingUpgrades.map((u, idx) => ({
+            index: idx,
+            id: u.id,
+            name: u.name,
+            tier: u.tier,
+            rarity: u.rarity,
+            badgeText: u.badgeText,
+          }))
+        : [],
+      pendingAnomaly: sim?.pendingAnomaly
+        ? {
+            id: sim.pendingAnomaly.id,
+            title: sim.pendingAnomaly.title,
+            choices: sim.pendingAnomaly.choices.map((c, idx) => ({
+              index: idx,
+              id: c.id,
+              label: c.label,
+              riskTag: c.riskTag,
+              effectSummary: c.effectSummary,
+            })),
+          }
+        : null,
+      ai: getAITelemetry(),
+      perf: { fps: perfStats.fps, simMs: perfStats.simMs, renderMs: perfStats.renderMs },
+    };
+  }
+
+  // --- Local Broadcast Bridge (WebSocket) ---
+  function sendBridgeMessage(payload) {
+    if (!bridgeWs || bridgeWs.readyState !== WebSocket.OPEN) return false;
+    try {
+      bridgeWs.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function connectBroadcastBridge(wsUrl) {
+    const normalized = normalizeBridgeWsUrl(wsUrl);
+    if (!normalized || typeof WebSocket !== 'function') return;
+
+    if (bridgeReconnectTimer !== null) {
+      window.clearTimeout(bridgeReconnectTimer);
+      bridgeReconnectTimer = null;
+    }
+
+    try {
+      const ws = new WebSocket(normalized);
+      bridgeWs = ws;
+
+      ws.addEventListener('open', () => {
+        bridgeConnected = true;
+        bridgeReconnectDelayMs = 2000;
+        sendBridgeMessage({
+          type: 'hello',
+          version: 2,
+          broadcast: isBroadcastMode,
+          capture: isCaptureMode,
+          resolution: captureResolution,
+        });
+        pushTacticalFeed('Local Broadcast Bridge connected.', 'info');
+        if (isCaptureMode && !captureActive) {
+          startBroadcastCapture(mediaUrlParam || deriveMediaWsUrl(normalized));
+        }
+      });
+
+      ws.addEventListener('message', (event) => {
+        if (typeof event.data !== 'string') return;
+        let msg;
+        try {
+          msg = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        if (!msg || typeof msg !== 'object') return;
+
+        if (msg.type === 'studio_ready') {
+          if (msg.votes?.counts) {
+            activeVoteState.votes = msg.votes.counts;
+            activeVoteState.updatedAt = Date.now();
+            renderVoteBars();
+          }
+          if (isCaptureMode && msg.mediaUrl && !captureActive) {
+            startBroadcastCapture(msg.mediaUrl);
+          }
+        } else if (msg.type === 'votes') {
+          activeVoteState.votes = msg.votes?.counts || msg.votes || null;
+          activeVoteState.updatedAt = Date.now();
+          renderVoteBars();
+        } else if (msg.type === 'decision') {
+          pushExternalDecision(msg);
+        } else if (msg.type === 'chat') {
+          pushChatOverlay(msg);
+        } else if (msg.type === 'posture' && msg.posture) {
+          setAIPosture(msg.posture, msg.reason || 'Bridge tactical override.', 12000);
+        } else if (msg.type === 'start_capture') {
+          startBroadcastCapture(msg.mediaUrl || mediaUrlParam || deriveMediaWsUrl(normalized));
+        } else if (msg.type === 'stop_capture') {
+          stopBroadcastCapture();
+        }
+      });
+
+      const handleDisconnect = () => {
+        if (bridgeWs !== ws) return;
+        bridgeConnected = false;
+        bridgeWs = null;
+        bridgeReconnectTimer = window.setTimeout(() => {
+          bridgeReconnectDelayMs = Math.min(8000, bridgeReconnectDelayMs * 1.5);
+          connectBroadcastBridge(normalized);
+        }, bridgeReconnectDelayMs);
+      };
+
+      ws.addEventListener('close', handleDisconnect);
+      ws.addEventListener('error', () => {
+        // Silent graceful fallback to 100% autonomous mode
+      });
+    } catch {
+      bridgeConnected = false;
+    }
+  }
+
+  function pushExternalDecision(dec) {
+    if (!dec || typeof dec !== 'object') return false;
+    let handled = false;
+
+    if (dec.posture) {
+      const appliedPosture = setAIPosture(dec.posture, dec.commentary || dec.reason || '', 12000);
+      if (appliedPosture) handled = true;
+    }
+
+    if (dec.commentary && typeof dec.commentary === 'string') {
+      pushTacticalFeed(dec.commentary, 'draft');
+      handled = true;
+    }
+
+    const parsedAction = parseExternalDecisionAction(dec, activeSim);
+    if (parsedAction) {
+      aiPendingExternalDecision = parsedAction;
+      handled = true;
+      if (activeSim && (activeSim.status === 'upgrade_draft' || activeSim.status === 'anomaly_event')) {
+        aiPlannedDraftDecision = parsedAction;
+        highlightDraftDecision(parsedAction);
+      }
+    }
+
+    return handled;
+  }
+
+  // --- Zero-Driver Headless Video + Audio Capture Compositor ---
+  function drawCaptureRoundedRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(x, y, w, h, r);
+    } else {
+      ctx.rect(x, y, w, h);
+    }
+  }
+
+  function renderBroadcastCaptureComposite(sim) {
+    if (!captureActive || !captureCtx || !captureCanvas || !canvas) return;
+
+    const cw = captureCanvas.width;
+    const ch = captureCanvas.height;
+    const sx = cw / 1280;
+    const sy = ch / 720;
+    const ctx = captureCtx;
+
+    ctx.save();
+    ctx.setTransform(sx, 0, 0, sy, 0, 0);
+
+    // 1. Studio Obsidian Background
+    ctx.fillStyle = '#05070f';
+    ctx.fillRect(0, 0, 1280, 720);
+
+    // 2. Top Studio Bar (1280 x 44)
+    ctx.fillStyle = '#0a1022';
+    ctx.fillRect(0, 0, 1280, 44);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, 44.5);
+    ctx.lineTo(1280, 44.5);
+    ctx.stroke();
+
+    ctx.textBaseline = 'middle';
+    ctx.font = '800 15px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillStyle = '#f1f5f9';
+    ctx.fillText('AETHER RIFT v2.0', 18, 22);
+
+    // Live badge (dynamically measured width so right edge never crowds text)
+    const pillText = 'LIVE · DUAL-BRAIN AI';
+    ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
+    const pillX = 180;
+    const pillW = Math.max(164, Math.ceil(ctx.measureText(pillText).width) + 26);
+    ctx.fillStyle = 'rgba(225, 29, 72, 0.28)';
+    drawCaptureRoundedRect(ctx, pillX, 11, pillW, 22, 11);
+    ctx.fill();
+    ctx.strokeStyle = '#fb7185';
+    ctx.stroke();
+    ctx.fillStyle = '#fecdd3';
+    ctx.fillText(pillText, pillX + 13, 22);
+
+    // Top bar metrics
+    const p = sim?.player || {};
+    ctx.font = '700 13px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillStyle = '#7dd3fc';
+    ctx.fillText(`SCORE ${formatScore(sim?.score || 0)}`, Math.max(364, pillX + pillW + 18), 22);
+    ctx.fillStyle = '#f1f5f9';
+    ctx.fillText(`W${sim?.wave || 1} · LOOP ${formatLoopRoman(sim?.loopCount || 1)}`, 540, 22);
+    ctx.fillStyle = (p.hp || 0) <= 1 && (p.aegisShield || 0) <= 0 ? '#fb7185' : '#38bdf8';
+    const aegisStr = (p.aegisShield || 0) > 0 ? `+${p.aegisShield} AEGIS` : '';
+    ctx.fillText(`HULL ${p.hp || 0}/${p.maxHp || 5} ${aegisStr}`, 690, 22);
+    ctx.fillStyle = '#a78bfa';
+    const cPct = Math.round(((p.chrono || 0) / Math.max(1, p.chronoMax || CHRONO_MAX)) * 100);
+    ctx.fillText(`CHRONO ${cPct}%`, 870, 22);
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillText(`COMBO ${formatCombo(p.combo || 1)}`, 995, 22);
+    ctx.fillStyle = '#34d399';
+    ctx.fillText(aiPilot.posture, 1140, 22);
+
+    // 3. Main 16:9 Arena Stage (944 x 531 at x=16, y=56)
+    const ax = 16;
+    const ay = 56;
+    const aw = 944;
+    const ah = 531;
+    try {
+      ctx.drawImage(canvas, 0, 0, canvas.width, canvas.height, ax, ay, aw, ah);
+    } catch {
+      // Canvas may not be drawable yet
+    }
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(ax, ay, aw, ah);
+
+    // If Upgrade Draft or Anomaly Modal is open, composite crisp broadcast cards right onto the video stream!
+    if (sim && sim.status === 'upgrade_draft' && Array.isArray(sim.pendingUpgrades) && sim.pendingUpgrades.length > 0) {
+      ctx.fillStyle = 'rgba(5, 8, 18, 0.84)';
+      ctx.fillRect(ax + 12, ay + 64, aw - 24, 390);
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(ax + 12, ay + 64, aw - 24, 390);
+
+      ctx.fillStyle = '#7dd3fc';
+      ctx.font = '800 18px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`RIFT RESONANCE — WAVE ${sim.wave} DRAFT`, ax + 32, ay + 96);
+
+      ctx.fillStyle = '#a7f3d0';
+      ctx.font = '700 12px ui-monospace, Menlo, Consolas, monospace';
+      const rationale = aiPlannedDraftDecision?.reason || 'AI Brain-2 evaluating build synergies…';
+      ctx.fillText(rationale.slice(0, 96), ax + 32, ay + 122);
+
+      const cards = sim.pendingUpgrades;
+      const cardW = 282;
+      const cardGap = 18;
+      const startX = ax + 32;
+      for (let i = 0; i < cards.length; i += 1) {
+        const u = cards[i];
+        const cx = startX + i * (cardW + cardGap);
+        const cy = ay + 144;
+        const chCard = 286;
+        const isSelected =
+          aiPlannedDraftDecision &&
+          (aiPlannedDraftDecision.kind === 'pick' || aiPlannedDraftDecision.kind === 'banish') &&
+          aiPlannedDraftDecision.index === i;
+
+        ctx.fillStyle = u.tier === 2 ? '#2b1e0a' : u.tier === 4 ? '#2d0c18' : '#0f1830';
+        drawCaptureRoundedRect(ctx, cx, cy, cardW, chCard, 10);
+        ctx.fill();
+        ctx.strokeStyle = isSelected ? '#34d399' : u.tier === 2 ? '#fbbf24' : u.tier === 4 ? '#fb7185' : '#38bdf8';
+        ctx.lineWidth = isSelected ? 3 : 1.5;
+        ctx.stroke();
+
+        ctx.fillStyle = '#fbbf24';
+        ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
+        ctx.fillText(`[${i + 1}] ${formatUpgradeRarityLabel(u)}`, cx + 14, cy + 26);
+
+        ctx.fillStyle = '#f1f5f9';
+        ctx.font = '800 16px ui-sans-serif, system-ui, sans-serif';
+        ctx.fillText(String(u.name || '').slice(0, 26), cx + 14, cy + 56);
+
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = '500 12px ui-sans-serif, system-ui, sans-serif';
+        const words = String(u.description || '').split(' ');
+        let line = '';
+        let ly = cy + 84;
+        for (let w = 0; w < words.length; w += 1) {
+          const test = line ? `${line} ${words[w]}` : words[w];
+          if (test.length > 34) {
+            ctx.fillText(line, cx + 14, ly);
+            line = words[w];
+            ly += 18;
+            if (ly > cy + 225) break;
+          } else {
+            line = test;
+          }
+        }
+        if (line && ly <= cy + 225) ctx.fillText(line, cx + 14, ly);
+
+        ctx.fillStyle = '#fbbf24';
+        ctx.font = '800 12px ui-monospace, Menlo, Consolas, monospace';
+        ctx.fillText(formatUpgradeStackLabel(u, p.upgrades), cx + 14, cy + chCard - 22);
+      }
+    } else if (sim && sim.status === 'anomaly_event' && sim.pendingAnomaly) {
+      const anom = sim.pendingAnomaly;
+      ctx.fillStyle = 'rgba(10, 8, 26, 0.88)';
+      ctx.fillRect(ax + 30, ay + 84, aw - 60, 340);
+      ctx.strokeStyle = '#a78bfa';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(ax + 30, ay + 84, aw - 60, 340);
+
+      ctx.fillStyle = '#ddd6fe';
+      ctx.font = '800 18px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`SECTOR ANOMALY · ${anom.title}`, ax + 50, ay + 118);
+
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '600 13px ui-sans-serif, system-ui, sans-serif';
+      ctx.fillText(String(anom.transmission || '').slice(0, 96), ax + 50, ay + 148);
+
+      const choices = anom.choices || [];
+      for (let i = 0; i < choices.length; i += 1) {
+        const c = choices[i];
+        const cx = ax + 50 + i * 428;
+        const cy = ay + 178;
+        const isSel = aiPlannedDraftDecision?.kind === 'anomaly' && aiPlannedDraftDecision.index === i;
+        ctx.fillStyle = '#141936';
+        drawCaptureRoundedRect(ctx, cx, cy, 412, 210, 10);
+        ctx.fill();
+        ctx.strokeStyle = isSel ? '#34d399' : '#a78bfa';
+        ctx.lineWidth = isSel ? 3 : 1.5;
+        ctx.stroke();
+
+        ctx.fillStyle = '#fbbf24';
+        ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
+        ctx.fillText(`[${i + 1}] ${c.riskTag || 'PROTOCOL'}`, cx + 16, cy + 28);
+        ctx.fillStyle = '#f1f5f9';
+        ctx.font = '800 16px ui-sans-serif, system-ui, sans-serif';
+        ctx.fillText(String(c.label || '').slice(0, 34), cx + 16, cy + 62);
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = '500 13px ui-sans-serif, system-ui, sans-serif';
+        ctx.fillText(String(c.effectSummary || '').slice(0, 52), cx + 16, cy + 98);
+      }
+    } else if (appPhase === 'game_over' && broadcastRestartRemaining > 0) {
+      ctx.fillStyle = 'rgba(8, 13, 28, 0.9)';
+      drawCaptureRoundedRect(ctx, ax + 180, ay + 175, aw - 360, 175, 12);
+      ctx.fill();
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.fillStyle = '#fbbf24';
+      ctx.font = '800 16px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`RUN #${marathonStats.runNumber} COMPLETE · AR2 HASH ${sim?.stateHash || '00000000'}`, ax + 206, ay + 212);
+      ctx.fillStyle = '#f1f5f9';
+      ctx.font = '800 22px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`SCORE ${formatScore(sim?.score || 0)}  ·  WAVE ${sim?.wave || 1}`, ax + 206, ay + 258);
+      ctx.fillStyle = '#7dd3fc';
+      ctx.font = '700 14px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`AUTO-DEPLOYING NEXT RUN IN ${broadcastRestartRemaining}s…`, ax + 206, ay + 310);
+    }
+
+    // 4. Bottom Live Ticker Bar (944 x 110 at x=16, y=598)
+    ctx.fillStyle = '#0b1226';
+    drawCaptureRoundedRect(ctx, 16, 598, 944, 110, 8);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(125, 211, 252, 0.3)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.fillStyle = '#7dd3fc';
+    ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
+    const biomeLabel = `${sim?.biome?.name || 'ACCRETION RIM'} · ${sim?.activeMutator?.name || 'STANDARD GRAVITY'}`;
+    ctx.fillText(`SECTOR: ${biomeLabel}`, 30, 616);
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText('COMMANDS: !1 !2 !3 · !reroll · !aggro !graze !survive !boss', 515, 616);
+
+    for (let i = 0; i < Math.min(3, tacticalFeed.length); i += 1) {
+      ctx.fillStyle = i === 0 ? '#f1f5f9' : '#94a3b8';
+      ctx.font = '600 12px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`▸ ${tacticalFeed[i].text.slice(0, 108)}`, 30, 642 + i * 22);
+    }
+
+    // 5. Right Studio Cockpit Panel (292 x 652 at x=974, y=56)
+    const rx = 974;
+    ctx.fillStyle = '#0a1022';
+    drawCaptureRoundedRect(ctx, rx, 56, 290, 652, 8);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
+    ctx.stroke();
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '800 10px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillText('AI THREAT DENSITY', rx + 14, 78);
+    const dPct = Math.round(Math.max(0, Math.min(1, Number(lastAITelemetry?.dangerLevel) || 0)) * 100);
+    ctx.fillStyle = dPct > 70 ? '#fb7185' : dPct > 40 ? '#fbbf24' : '#34d399';
+    ctx.fillText(`${dPct}%`, rx + 242, 78);
+    ctx.fillStyle = '#15213b';
+    ctx.fillRect(rx + 14, 90, 262, 8);
+    ctx.fillStyle = dPct > 70 ? '#e11d48' : dPct > 40 ? '#fbbf24' : '#34d399';
+    ctx.fillRect(rx + 14, 90, (262 * dPct) / 100, 8);
+
+    // Build Tree in Capture Panel
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText('LIVE BUILD TREE', rx + 14, 122);
+    let by = 144;
+    const syns = Array.isArray(p.synergies) ? p.synergies : [];
+    for (let i = 0; i < syns.length && by < 360; i += 1) {
+      ctx.fillStyle = '#fef08a';
+      ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`★ ${getUpgradeById(syns[i])?.name || syns[i]}`, rx + 14, by);
+      by += 18;
+    }
+    const pacts = Array.isArray(p.pacts) ? p.pacts : [];
+    for (let i = 0; i < pacts.length && by < 360; i += 1) {
+      ctx.fillStyle = '#fda4af';
+      ctx.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`☠ ${getUpgradeById(pacts[i])?.name || pacts[i]}`, rx + 14, by);
+      by += 18;
+    }
+    const ascEntries = Object.entries(p.ascensions || {}).filter(([, v]) => v > 0);
+    for (let i = 0; i < ascEntries.length && by < 380; i += 1) {
+      const [id, v] = ascEntries[i];
+      const def = getUpgradeById(id);
+      ctx.fillStyle = '#fed7aa';
+      ctx.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`▲ ${def?.name || id} +${v}`, rx + 14, by);
+      by += 17;
+    }
+    const mods = Object.entries(p.upgrades || {})
+      .filter(([, v]) => v > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 7);
+    for (let i = 0; i < mods.length && by < 398; i += 1) {
+      const [id, v] = mods[i];
+      const def = getUpgradeById(id);
+      ctx.fillStyle = '#7dd3fc';
+      ctx.font = '600 11px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`• ${def?.name || id} (${v}/${def?.maxStacks || 3})`, rx + 14, by);
+      by += 17;
+    }
+    if (syns.length === 0 && pacts.length === 0 && ascEntries.length === 0 && mods.length === 0) {
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+      drawCaptureRoundedRect(ctx, rx + 14, 138, 262, 52, 6);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.24)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText('Awaiting Wave 1 Draft', rx + 24, 156);
+      ctx.fillStyle = '#7dd3fc';
+      ctx.font = '600 10px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText('0/6 Synergies · 18 Modules Pool', rx + 24, 175);
+    }
+
+    // Live Chat in Capture Panel
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '800 10px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillText('LIVE VIEWER CHAT', rx + 14, 430);
+    if (liveChatItems.length === 0) {
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+      drawCaptureRoundedRect(ctx, rx + 14, 444, 262, 74, 6);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(167, 139, 250, 0.28)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '700 10.5px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText('YouTube & Twitch Live Chat Ready', rx + 24, 463);
+      ctx.fillStyle = '#7dd3fc';
+      ctx.font = '600 10px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText('Type !1 !2 !3 !reroll', rx + 24, 483);
+      ctx.fillStyle = '#a78bfa';
+      ctx.fillText('!aggro !graze !survive !boss', rx + 24, 501);
+    } else {
+      for (let i = 0; i < Math.min(5, liveChatItems.length); i += 1) {
+        const msg = liveChatItems[i];
+        ctx.fillStyle = msg.platform === 'youtube' ? '#fda4af' : '#ddd6fe';
+        ctx.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
+        const prefix = msg.platform === 'youtube' ? '[YT]' : '[TTV]';
+        ctx.fillText(`${prefix} ${msg.user}: ${msg.text}`.slice(0, 38), rx + 14, 452 + i * 20);
+      }
+    }
+
+    // Marathon Footer in Capture Panel
+    ctx.fillStyle = '#060a16';
+    ctx.fillRect(rx + 10, 646, 270, 50);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+    ctx.strokeRect(rx + 10, 646, 270, 50);
+    ctx.fillStyle = '#7dd3fc';
+    ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillText(
+      `RUN #${Math.max(1, marathonStats.runNumber)} · BEST W${Math.max(marathonStats.bestWave, sim?.wave || 1)}`,
+      rx + 20,
+      664
+    );
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillText(
+      `BEST ${formatScore(Math.max(marathonStats.bestScore, sim?.score || 0))} · ${(sim?.stateHash || '00000000').slice(0, 8)}`,
+      rx + 20,
+      682
+    );
+
+    ctx.restore();
+  }
+
+  function pickSupportedMediaMime() {
+    if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+      return '';
+    }
+    const candidates = [
+      'video/webm;codecs=vp8,opus',
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=vp8',
+      'video/webm',
+    ];
+    for (let i = 0; i < candidates.length; i += 1) {
+      if (MediaRecorder.isTypeSupported(candidates[i])) {
+        return candidates[i];
+      }
+    }
+    return '';
+  }
+
+  function stopBroadcastCapture() {
+    captureActive = false;
+    if (captureMediaRecorder) {
+      try {
+        if (captureMediaRecorder.state !== 'inactive') {
+          captureMediaRecorder.stop();
+        }
+      } catch {
+        // Ignore stop failure
+      }
+      captureMediaRecorder = null;
+    }
+    if (captureMediaWs) {
+      try {
+        captureMediaWs.close();
+      } catch {
+        // Ignore close failure
+      }
+      captureMediaWs = null;
+    }
+    if (captureCombinedStream) {
+      try {
+        for (const t of captureCombinedStream.getVideoTracks()) {
+          t.stop();
+        }
+      } catch {
+        // Ignore stop error
+      }
+      captureCombinedStream = null;
+    }
+    return true;
+  }
+
+  function startBroadcastCapture(wsUrl) {
+    const targetUrl =
+      normalizeBridgeWsUrl(wsUrl) || mediaUrlParam || deriveMediaWsUrl(bridgeUrlParam);
+    if (!targetUrl) {
+      return { ok: false, error: 'Missing media WebSocket URL for broadcast capture.' };
+    }
+    if (typeof MediaRecorder === 'undefined') {
+      return { ok: false, error: 'MediaRecorder API unavailable in this browser.' };
+    }
+
+    stopBroadcastCapture();
+
+    if (!captureCanvas) {
+      captureCanvas = document.createElement('canvas');
+      captureCanvas.width = captureResolution.w;
+      captureCanvas.height = captureResolution.h;
+      captureCtx = captureCanvas.getContext('2d', { alpha: false });
+    }
+
+    audio.unlock();
+    if (!settings.muted) {
+      audio.resume();
+    }
+
+    // Draw initial frame immediately before calling captureStream
+    captureActive = true;
+    renderBroadcastCaptureComposite(activeSim || previewSim);
+
+    const videoStream =
+      typeof captureCanvas.captureStream === 'function'
+        ? captureCanvas.captureStream(captureFps)
+        : canvas.captureStream(captureFps);
+    const audioStream = typeof audio.getMediaStream === 'function' ? audio.getMediaStream() : null;
+
+    const tracks = [...videoStream.getVideoTracks()];
+    if (audioStream && typeof audioStream.getAudioTracks === 'function') {
+      tracks.push(...audioStream.getAudioTracks());
+    }
+    captureCombinedStream = new MediaStream(tracks);
+
+    captureMimeType = pickSupportedMediaMime();
+    captureTargetUrl = targetUrl;
+
+    try {
+      const ws = new WebSocket(targetUrl);
+      ws.binaryType = 'arraybuffer';
+      captureMediaWs = ws;
+
+      ws.addEventListener('open', () => {
+        try {
+          const recOpts = {
+            videoBitsPerSecond: 4_500_000,
+            audioBitsPerSecond: 128_000,
+          };
+          if (captureMimeType) {
+            recOpts.mimeType = captureMimeType;
+          }
+          captureMediaRecorder = new MediaRecorder(captureCombinedStream, recOpts);
+        } catch {
+          captureMediaRecorder = new MediaRecorder(captureCombinedStream);
+        }
+
+        captureMediaRecorder.addEventListener('dataavailable', (ev) => {
+          if (
+            ev.data &&
+            ev.data.size > 0 &&
+            captureMediaWs &&
+            captureMediaWs.readyState === WebSocket.OPEN
+          ) {
+            try {
+              captureMediaWs.send(ev.data);
+            } catch {
+              // Drop chunk cleanly on transient socket backpressure
+            }
+          }
+        });
+
+        captureMediaRecorder.start(250);
+        pushTacticalFeed(`Media capture streaming (${captureMimeType || 'webm'}) @ 60 FPS.`, 'info');
+      });
+
+      ws.addEventListener('close', () => {
+        if (captureMediaWs === ws) {
+          stopBroadcastCapture();
+        }
+      });
+
+      ws.addEventListener('error', () => {
+        // Silent teardown on unavailable media receiver
+      });
+    } catch (err) {
+      stopBroadcastCapture();
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to open capture WebSocket.',
+      };
+    }
+
+    return {
+      ok: true,
+      active: captureActive,
+      mimeType: captureMimeType || 'video/webm',
+      wsUrl: captureTargetUrl,
+      width: captureCanvas.width,
+      height: captureCanvas.height,
+    };
   }
 
   // --- Title / Start Screen ---
@@ -520,16 +2048,18 @@ function initApp() {
     replayExpectedMatched = null;
     replayLiveVerified = null;
     replayFrameIndex = 0;
-    replayConsumedUpgradeTicks = new Set();
     replayHadError = false;
   }
 
   function showTitleScreen() {
+    clearAIDraftTimers();
+    clearBroadcastRestartTimer();
     closeAllDialogs();
     appPhase = 'title';
     pausedByInfoDialog = false;
     activeSim = null;
     recorder = null;
+    lastAITelemetry = null;
     resetReplayState();
 
     inputController.setEnabled(false);
@@ -546,7 +2076,7 @@ function initApp() {
     syncHud(previewSim);
     refreshDailyDateLabel();
     syncHudActionAvailability();
-    document.title = 'AETHER RIFT — Gravity Bullet-Hell Arena';
+    document.title = 'AETHER RIFT v2.0 — Gravity Bullet-Hell Arena';
   }
 
   // --- Run Lifecycle ---
@@ -576,6 +2106,8 @@ function initApp() {
 
   function startRun(opts = {}) {
     audio.unlock();
+    clearAIDraftTimers();
+    clearBroadcastRestartTimer();
     closeAllDialogs();
 
     const mode = VALID_MODES.has(opts.mode) ? opts.mode : getSelectedMode();
@@ -584,7 +2116,19 @@ function initApp() {
       : getSelectedDifficulty();
     const { seedUint32, label } = resolveRunSeed(mode, opts.seed);
 
-    updateSettings({ difficulty });
+    if (typeof opts.agentMode === 'boolean') {
+      aiEnabled = opts.agentMode;
+    } else if (!isBroadcastMode && opts.fromForm) {
+      aiEnabled = getSelectedPilot() === 'ai';
+    }
+
+    if (!isBroadcastMode) {
+      updateSettings({ difficulty, agentMode: aiEnabled });
+    } else {
+      syncAiButtonUI();
+    }
+
+    marathonStats.runNumber += 1;
 
     currentRunConfig = {
       mode,
@@ -604,6 +2148,15 @@ function initApp() {
       mode,
     });
 
+    aiPilot.lastCommentaryTick = -999;
+    aiPilot.lastComboMilestone = 0;
+    aiPilot.lastLoopAnnounced = 1;
+    aiPilot.lastDraftTick = -1;
+    aiPilot.draftNonPickCountOnTick = 0;
+    lastAITelemetry = null;
+    lastAutoPostureTick = 0;
+    aiPendingExternalDecision = null;
+
     resetReplayState();
     pausedByInfoDialog = false;
     pendingEvents.length = 0;
@@ -618,13 +2171,28 @@ function initApp() {
     syncHud(activeSim);
     syncHudActionAvailability();
 
-    inputController.setEnabled(true);
+    inputController.setEnabled(!aiEnabled);
     if (!settings.muted) {
       audio.resume();
     }
 
-    document.title = `Wave 1 | AETHER RIFT`;
-    announce(`Run started. ${formatModeLabel(mode)} mode, ${formatDifficultyLabel(difficulty)} difficulty, Wave 1.`);
+    pushTacticalFeed(
+      `RUN #${marathonStats.runNumber} DEPLOYED · ${formatModeLabel(mode)} · Seed ${label} (${aiEnabled ? 'AI PILOT' : 'HUMAN'}).`,
+      'info'
+    );
+    sendBridgeMessage({
+      type: 'event',
+      eventType: 'run_start',
+      runNumber: marathonStats.runNumber,
+      seed: seedUint32,
+      mode,
+      difficulty,
+    });
+
+    document.title = `Wave 1 | AETHER RIFT v2.0`;
+    announce(
+      `Run started. ${formatModeLabel(mode)} mode, ${formatDifficultyLabel(difficulty)} difficulty, ${aiEnabled ? 'AI Dual-Brain Pilot' : 'Human Pilot'}, Wave 1.`
+    );
     return getStateSummary();
   }
 
@@ -635,11 +2203,12 @@ function initApp() {
     audio.suspend();
 
     const summary = getSimulationSummary(activeSim);
-    pauseWave.textContent = `Wave ${summary.wave}`;
+    pauseWave.textContent = `Wave ${summary.wave} · Loop ${formatLoopRoman(summary.loopCount)}`;
     pauseScore.textContent = formatScore(summary.score);
     pauseSeed.textContent = currentRunConfig.seedLabel;
     pauseHash.textContent = summary.stateHash || '00000000';
 
+    syncAiButtonUI();
     syncHudActionAvailability();
     announce('Simulation paused.');
 
@@ -654,7 +2223,7 @@ function initApp() {
     pausedByInfoDialog = false;
     accumulator = 0;
     lastFrameTime = performance.now();
-    inputController.setEnabled(true);
+    inputController.setEnabled(!aiEnabled);
     if (!settings.muted) {
       audio.resume();
     }
@@ -662,22 +2231,154 @@ function initApp() {
     announce('Simulation resumed.');
   }
 
-  // --- Upgrade Draft ---
-  function openUpgradeDraft() {
-    if (!activeSim || activeSim.status !== 'upgrade_draft') return;
-    appPhase = 'upgrade_draft';
-    inputController.setEnabled(false);
-    syncHudActionAvailability();
+  // --- AI Draft & Anomaly Showcase Decision Orchestrator ---
+  function highlightDraftDecision(decision) {
+    if (!decision) return;
+    if (appPhase === 'upgrade_draft' && dialogUpgrade.open) {
+      const cards = upgradeCardsContainer.querySelectorAll('.upgrade-card');
+      cards.forEach((card, idx) => {
+        const match = (decision.kind === 'pick' || decision.kind === 'banish') && idx === decision.index;
+        card.dataset.aiSelected = match ? 'true' : 'false';
+      });
+      if (upgradeAiBanner) {
+        upgradeAiBanner.hidden = false;
+        const actionTag =
+          decision.kind === 'reroll'
+            ? 'REROLL'
+            : decision.kind === 'banish'
+              ? `BANISH #${decision.index + 1}`
+              : `LOCK #${decision.index + 1}`;
+        upgradeAiBanner.textContent = `DUAL-BRAIN AI [${actionTag}] — ${decision.reason}`;
+      }
+    } else if (appPhase === 'anomaly_event' && dialogAnomaly.open) {
+      const cards = anomalyChoicesContainer.querySelectorAll('.anomaly-card');
+      cards.forEach((card, idx) => {
+        card.dataset.aiSelected = idx === decision.index ? 'true' : 'false';
+      });
+      if (anomalyAiBanner) {
+        anomalyAiBanner.hidden = false;
+        anomalyAiBanner.textContent = `DUAL-BRAIN AI [PROTOCOL #${decision.index + 1}] — ${decision.reason}`;
+      }
+    }
+  }
 
-    upgradeWaveBadge.textContent = `WAVE ${activeSim.wave} CLEARED`;
+  function executePlannedAIDraftDecision(decision) {
+    if (!aiEnabled || !activeSim || !decision) return;
+    if (activeSim.status === 'anomaly_event') {
+      const idx = Math.max(
+        0,
+        Math.min((activeSim.pendingAnomaly?.choices?.length || 1) - 1, Number(decision.index) || 0)
+      );
+      pushTacticalFeed(decision.reason, 'draft');
+      triggerAnomalyChoice(idx);
+      return;
+    }
+    if (activeSim.status === 'upgrade_draft') {
+      pushTacticalFeed(decision.reason, 'draft');
+      if (decision.kind === 'reroll' && (activeSim.player?.rerolls || 0) > 0) {
+        triggerReroll();
+        return;
+      }
+      if (decision.kind === 'banish' && (activeSim.player?.banishes || 0) > 0) {
+        const bIdx = Math.max(
+          0,
+          Math.min((activeSim.pendingUpgrades?.length || 1) - 1, Number(decision.index) || 0)
+        );
+        if (triggerBanish(bIdx)) return;
+      }
+      const pIdx = Math.max(
+        0,
+        Math.min((activeSim.pendingUpgrades?.length || 1) - 1, Number(decision.index) || 0)
+      );
+      triggerUpgradeChoice(pIdx);
+    }
+  }
+
+  function scheduleAIDraftTurn() {
+    clearAIDraftTimers();
+    if (!aiEnabled || !activeSim) return;
+    if (activeSim.status !== 'upgrade_draft' && activeSim.status !== 'anomaly_event') return;
+
+    aiPendingExternalDecision = null;
+
+    if (activeSim.status === 'upgrade_draft' && upgradeAiBanner) {
+      upgradeAiBanner.hidden = false;
+      upgradeAiBanner.textContent = 'DUAL-BRAIN AI — Evaluating 3-tier synergies & viewer votes…';
+    } else if (activeSim.status === 'anomaly_event' && anomalyAiBanner) {
+      anomalyAiBanner.hidden = false;
+      anomalyAiBanner.textContent = 'DUAL-BRAIN AI — Analyzing anomaly risk/reward matrix…';
+    }
+
+    sendBridgeMessage({
+      type: 'draft_request',
+      status: activeSim.status,
+      tick: activeSim.tick,
+      wave: activeSim.wave,
+      pendingUpgrades: activeSim.pendingUpgrades || [],
+      pendingAnomaly: activeSim.pendingAnomaly
+        ? {
+            id: activeSim.pendingAnomaly.id,
+            title: activeSim.pendingAnomaly.title,
+            transmission: activeSim.pendingAnomaly.transmission,
+            choices: activeSim.pendingAnomaly.choices.map((c) => ({
+              id: c.id,
+              label: c.label,
+              effectSummary: c.effectSummary,
+              riskTag: c.riskTag,
+            })),
+          }
+        : null,
+      snapshot: getBroadcastSnapshot(),
+    });
+
+    aiDraftPreviewTimer = window.setTimeout(() => {
+      aiDraftPreviewTimer = null;
+      if (!aiEnabled || !activeSim) return;
+      if (activeSim.status !== 'upgrade_draft' && activeSim.status !== 'anomaly_event') return;
+      const decision = aiPendingExternalDecision || decideAIDraftAction(activeSim, aiPilot);
+      aiPlannedDraftDecision = decision;
+      highlightDraftDecision(decision);
+    }, AI_DRAFT_PREVIEW_MS);
+
+    aiDraftCommitTimer = window.setTimeout(() => {
+      aiDraftCommitTimer = null;
+      if (!aiEnabled || !activeSim) return;
+      if (activeSim.status !== 'upgrade_draft' && activeSim.status !== 'anomaly_event') return;
+      const finalDecision =
+        aiPendingExternalDecision || aiPlannedDraftDecision || decideAIDraftAction(activeSim, aiPilot);
+      aiPendingExternalDecision = null;
+      aiPlannedDraftDecision = null;
+      executePlannedAIDraftDecision(finalDecision);
+    }, AI_DRAFT_COMMIT_MS);
+  }
+
+  // --- Upgraded 3-Tier Draft Modal (Reroll + Per-Card Banish) ---
+  function renderUpgradeDraftCards() {
+    if (!activeSim || activeSim.status !== 'upgrade_draft') return;
+
+    const p = activeSim.player || {};
+    const rerolls = Math.max(0, Math.floor(p.rerolls ?? 0));
+    const banishes = Math.max(0, Math.floor(p.banishes ?? 0));
+
+    upgradeWaveBadge.textContent = `WAVE ${activeSim.wave} · ${activeSim.biome?.name || 'RIFT'}`;
+    draftRerollCount.textContent = String(rerolls);
+    btnDraftReroll.disabled = rerolls <= 0;
+    draftBanishStatus.textContent = `Banishes: ${banishes}`;
+
     upgradeCardsContainer.replaceChildren();
+    focusedDraftIndex = 0;
 
     const choices = Array.isArray(activeSim.pendingUpgrades) ? activeSim.pendingUpgrades : [];
     choices.forEach((upg, index) => {
+      const slot = document.createElement('div');
+      slot.className = 'upgrade-slot';
+
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'upgrade-card';
       btn.dataset.upgradeIndex = String(index);
+      btn.dataset.tier = String(upg.tier || 1);
+      btn.dataset.rarity = String(upg.rarity || 'COMMON');
       if (index === 0) {
         btn.autofocus = true;
       }
@@ -689,11 +2390,12 @@ function initApp() {
       keyBadge.className = 'upgrade-key';
       keyBadge.textContent = String(index + 1);
 
-      const tagEl = document.createElement('span');
-      tagEl.className = 'upgrade-tag';
-      tagEl.textContent = String(upg.tag || 'MODULE');
+      const rarityBadge = document.createElement('span');
+      rarityBadge.className = 'upgrade-rarity-badge';
+      rarityBadge.dataset.rarity = String(upg.rarity || 'COMMON');
+      rarityBadge.textContent = formatUpgradeRarityLabel(upg);
 
-      topRow.append(keyBadge, tagEl);
+      topRow.append(keyBadge, rarityBadge);
 
       const nameEl = document.createElement('span');
       nameEl.className = 'upgrade-name';
@@ -703,25 +2405,153 @@ function initApp() {
       descEl.className = 'upgrade-desc';
       descEl.textContent = String(upg.description || '');
 
-      const owned = getUpgradeStackCount(activeSim.player?.upgrades, upg.id);
-      const maxStacks = Number(upg.maxStacks) || 1;
+      btn.append(topRow, nameEl, descEl);
+
+      const hint = getUpgradeHintText(upg);
+      if (hint) {
+        const hintEl = document.createElement('span');
+        hintEl.className = 'upgrade-hint';
+        if (hint.isRisk) hintEl.dataset.risk = 'true';
+        hintEl.textContent = hint.text;
+        btn.appendChild(hintEl);
+      }
+
+      const footRow = document.createElement('div');
+      footRow.className = 'upgrade-card-foot';
+
+      const tagEl = document.createElement('span');
+      tagEl.className = 'upgrade-tag';
+      tagEl.textContent = String(upg.tag || 'MODULE');
+
       const stacksEl = document.createElement('span');
       stacksEl.className = 'upgrade-stacks';
-      stacksEl.textContent = `Stack ${owned} / ${maxStacks}`;
+      stacksEl.textContent = formatUpgradeStackLabel(upg, p.upgrades);
 
-      btn.append(topRow, nameEl, descEl, stacksEl);
+      footRow.append(tagEl, stacksEl);
+      btn.appendChild(footRow);
+
+      btn.addEventListener('focus', () => {
+        focusedDraftIndex = index;
+      });
       btn.addEventListener('click', () => {
         triggerUpgradeChoice(index);
       });
 
-      upgradeCardsContainer.appendChild(btn);
-    });
+      const isInfiniteAsc =
+        upg.tier === 3 || upg.isInfinite || upg.maxStacks === Infinity;
+      const banishBtn = document.createElement('button');
+      banishBtn.type = 'button';
+      banishBtn.className = 'btn-banish';
+      banishBtn.dataset.banishIndex = String(index);
+      banishBtn.disabled = banishes <= 0 || isInfiniteAsc;
+      if (isInfiniteAsc) {
+        banishBtn.textContent = 'Ascension Locked';
+        banishBtn.title = 'Ascensions cannot be banished';
+        banishBtn.setAttribute('aria-label', `${upg.name || `Card ${index + 1}`}: Ascensions cannot be banished`);
+      } else {
+        banishBtn.textContent = banishes > 0 ? `Banish Card (${banishes})` : 'No Banishes Left';
+        banishBtn.setAttribute('aria-label', `Banish ${upg.name || `card ${index + 1}`} (${banishes} remaining)`);
+      }
+      banishBtn.addEventListener('click', () => {
+        triggerBanish(index);
+      });
 
-    announce(`Wave ${activeSim.wave} cleared. Choose one of ${choices.length} tactical upgrades.`);
+      slot.append(btn, banishBtn);
+      upgradeCardsContainer.appendChild(slot);
+    });
+  }
+
+  function openUpgradeDraft() {
+    if (!activeSim || activeSim.status !== 'upgrade_draft') return;
+    appPhase = 'upgrade_draft';
+    inputController.setEnabled(false);
+    syncHudActionAvailability();
+
+    if (upgradeAiBanner) {
+      upgradeAiBanner.hidden = !aiEnabled;
+    }
+
+    renderUpgradeDraftCards();
+
+    const choices = Array.isArray(activeSim.pendingUpgrades) ? activeSim.pendingUpgrades : [];
+    announce(`Wave ${activeSim.wave} cleared. Choose one of ${choices.length} tactical upgrades, or press R to reroll.`);
 
     if (!dialogUpgrade.open) {
       dialogUpgrade.showModal();
     }
+
+    if (aiEnabled) {
+      scheduleAIDraftTurn();
+    }
+  }
+
+  function triggerReroll() {
+    if (
+      appPhase !== 'upgrade_draft' ||
+      !activeSim ||
+      activeSim.status !== 'upgrade_draft' ||
+      !recorder
+    ) {
+      return false;
+    }
+
+    const tickBefore = activeSim.tick;
+    const rerollEvents = [];
+    const ok = rerollUpgradeDraft(activeSim, rerollEvents);
+    if (!ok) return false;
+    clearAIDraftTimers();
+
+    recorder.recordDraftAction(tickBefore, DRAFT_ACTION_KINDS.REROLL, 0);
+
+    if (rerollEvents.length > 0) {
+      audio.processEvents(rerollEvents, activeSim);
+      pendingEvents.push(...rerollEvents);
+    }
+
+    renderUpgradeDraftCards();
+    announce(`Draft rerolled. ${activeSim.player?.rerolls ?? 0} rerolls remaining.`);
+
+    if (aiEnabled) {
+      scheduleAIDraftTurn();
+    }
+    return true;
+  }
+
+  function triggerBanish(choiceIndex) {
+    if (
+      appPhase !== 'upgrade_draft' ||
+      !activeSim ||
+      activeSim.status !== 'upgrade_draft' ||
+      !recorder
+    ) {
+      return false;
+    }
+
+    const idx = Number(choiceIndex);
+    const choices = activeSim.pendingUpgrades || [];
+    if (!Number.isInteger(idx) || idx < 0 || idx >= choices.length) return false;
+
+    const removedName = choices[idx]?.name || `Card ${idx + 1}`;
+    const tickBefore = activeSim.tick;
+    const banishEvents = [];
+    const ok = banishUpgradeChoice(activeSim, idx, banishEvents);
+    if (!ok) return false;
+    clearAIDraftTimers();
+
+    recorder.recordDraftAction(tickBefore, DRAFT_ACTION_KINDS.BANISH, idx);
+
+    if (banishEvents.length > 0) {
+      audio.processEvents(banishEvents, activeSim);
+      pendingEvents.push(...banishEvents);
+    }
+
+    renderUpgradeDraftCards();
+    announce(`${removedName} banished from pool. ${activeSim.player?.banishes ?? 0} banishes remaining.`);
+
+    if (aiEnabled) {
+      scheduleAIDraftTurn();
+    }
+    return true;
   }
 
   function triggerUpgradeChoice(choiceIndex) {
@@ -743,11 +2573,13 @@ function initApp() {
     const upgradeEvents = [];
     const ok = chooseUpgrade(activeSim, idx, upgradeEvents);
     if (!ok) return false;
+    clearAIDraftTimers();
 
-    recorder.recordUpgrade(tickBefore, idx);
+    recorder.recordDraftAction(tickBefore, DRAFT_ACTION_KINDS.PICK, idx);
 
     if (upgradeEvents.length > 0) {
       audio.processEvents(upgradeEvents, activeSim);
+      syncLoreUnlocksFromSim(activeSim, upgradeEvents);
       pendingEvents.push(...upgradeEvents);
     }
 
@@ -756,14 +2588,141 @@ function initApp() {
       dialogUpgrade.close('picked');
     }
 
+    if (chosen?.tier === 2) {
+      pushTacticalFeed(`OVERCLOCK SYNERGY AWAKENED: ${chosen.name}!`, 'synergy');
+      sendBridgeMessage({ type: 'event', eventType: 'synergy_unlock', id: chosen.id, name: chosen.name });
+    } else if (chosen?.tier === 4) {
+      pushTacticalFeed(`VOID PACT SEALED: ${chosen.name}!`, 'boss');
+    }
+    sendBridgeMessage({ type: 'draft_resolved', id: chosen?.id || null, index: idx });
+
     appPhase = 'playing';
     accumulator = 0;
     lastFrameTime = performance.now();
-    inputController.setEnabled(true);
+    inputController.setEnabled(!aiEnabled);
     syncHud(activeSim);
     syncHudActionAvailability();
-    document.title = `Wave ${activeSim.wave} | AETHER RIFT`;
+    document.title = `Wave ${activeSim.wave} | AETHER RIFT v2.0`;
     announce(`${chosen?.name || 'Upgrade'} installed. Wave ${activeSim.wave} engaged.`);
+    return true;
+  }
+
+  // --- Sector Anomaly Modal ---
+  function openAnomalyDialog() {
+    if (!activeSim || activeSim.status !== 'anomaly_event' || !activeSim.pendingAnomaly) return;
+    appPhase = 'anomaly_event';
+    inputController.setEnabled(false);
+    syncHudActionAvailability();
+
+    const anomaly = activeSim.pendingAnomaly;
+    anomalyTitle.textContent = anomaly.title || 'Sector Anomaly Detected';
+    anomalyWaveBadge.textContent = `WAVE ${activeSim.wave} ANOMALY`;
+    const spk = anomaly.speaker || { id: 'ORACLE', title: 'RIFT TELEMETRY', color: '#b56bff' };
+    anomalySpeaker.textContent = `${spk.id} · ${spk.title}`;
+    anomalyText.textContent = anomaly.transmission || '';
+
+    if (anomalyAiBanner) {
+      anomalyAiBanner.hidden = !aiEnabled;
+    }
+
+    anomalyChoicesContainer.replaceChildren();
+    const choices = Array.isArray(anomaly.choices) ? anomaly.choices : [];
+    choices.forEach((choice, index) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'anomaly-card';
+      btn.dataset.anomalyIndex = String(index);
+      if (index === 0) btn.autofocus = true;
+
+      const topRow = document.createElement('div');
+      topRow.className = 'upgrade-card-top';
+
+      const keyBadge = document.createElement('span');
+      keyBadge.className = 'upgrade-key';
+      keyBadge.textContent = String(index + 1);
+
+      const riskTag = document.createElement('span');
+      riskTag.className = 'anomaly-risk-tag';
+      riskTag.textContent = String(choice.riskTag || 'PROTOCOL');
+
+      topRow.append(keyBadge, riskTag);
+
+      const titleEl = document.createElement('span');
+      titleEl.className = 'anomaly-card-title';
+      titleEl.textContent = String(choice.label || `Option ${index + 1}`);
+
+      const effectEl = document.createElement('span');
+      effectEl.className = 'anomaly-card-effect';
+      effectEl.textContent = String(choice.effectSummary || '');
+
+      btn.append(topRow, titleEl, effectEl);
+      btn.addEventListener('click', () => {
+        triggerAnomalyChoice(index);
+      });
+
+      anomalyChoicesContainer.appendChild(btn);
+    });
+
+    announce(`Sector anomaly: ${anomaly.title}. Press 1 or 2 to commit.`);
+
+    if (!dialogAnomaly.open) {
+      dialogAnomaly.showModal();
+    }
+
+    if (aiEnabled) {
+      scheduleAIDraftTurn();
+    }
+  }
+
+  function triggerAnomalyChoice(choiceIndex) {
+    if (
+      appPhase !== 'anomaly_event' ||
+      !activeSim ||
+      activeSim.status !== 'anomaly_event' ||
+      !recorder
+    ) {
+      return false;
+    }
+
+    const idx = Number(choiceIndex);
+    const choices = activeSim.pendingAnomaly?.choices || [];
+    if (!Number.isInteger(idx) || idx < 0 || idx >= choices.length) return false;
+
+    const chosen = choices[idx];
+    const tickBefore = activeSim.tick;
+    const anomEvents = [];
+    const ok = chooseAnomaly(activeSim, idx, anomEvents);
+    if (!ok) return false;
+    clearAIDraftTimers();
+
+    recorder.recordDraftAction(tickBefore, DRAFT_ACTION_KINDS.ANOMALY, idx);
+
+    if (anomEvents.length > 0) {
+      audio.processEvents(anomEvents, activeSim);
+      syncLoreUnlocksFromSim(activeSim, anomEvents);
+      pendingEvents.push(...anomEvents);
+    }
+
+    if (dialogAnomaly.open) {
+      dialogAnomaly.returnValue = 'chosen';
+      dialogAnomaly.close('chosen');
+    }
+
+    pushTacticalFeed(`ANOMALY RESOLVED: ${chosen?.label || `Option ${idx + 1}`}.`, 'draft');
+    sendBridgeMessage({ type: 'anomaly_resolved', choiceId: chosen?.id || null, index: idx });
+    syncHud(activeSim);
+
+    if (activeSim.status === 'upgrade_draft') {
+      openUpgradeDraft();
+    } else if (activeSim.status === 'game_over') {
+      handleGameOver();
+    } else {
+      appPhase = 'playing';
+      accumulator = 0;
+      lastFrameTime = performance.now();
+      inputController.setEnabled(!aiEnabled);
+      syncHudActionAvailability();
+    }
     return true;
   }
 
@@ -783,14 +2742,21 @@ function initApp() {
 
   function handleGameOver() {
     if (!activeSim) return;
+    clearAIDraftTimers();
     appPhase = 'game_over';
     inputController.setEnabled(false);
     syncHudActionAvailability();
 
     const summary = getSimulationSummary(activeSim);
+    syncLoreUnlocksFromSim(activeSim, []);
+
     const encodedReplay = encodeCurrentRecorder();
     lastReplayCode = encodedReplay;
     lastRunStateHash = encodedReplay ? summary.stateHash : null;
+
+    marathonStats.bestWave = Math.max(marathonStats.bestWave, summary.wave || 1);
+    marathonStats.bestScore = Math.max(marathonStats.bestScore, Math.floor(summary.score || 0));
+    marathonStats.lastHash = String(summary.stateHash || '00000000');
 
     const record = {
       id: `${Date.now().toString(36)}-${summary.stateHash}`,
@@ -809,8 +2775,55 @@ function initApp() {
     const updatedBoard = saveRunRecord(storage, record);
     const isTopRecord = updatedBoard.length > 0 && updatedBoard[0].id === record.id;
 
+    sendBridgeMessage({
+      type: 'event',
+      eventType: 'game_over',
+      runNumber: marathonStats.runNumber,
+      summary,
+      replayCode: encodedReplay || '',
+    });
+
+    pushTacticalFeed(
+      `RUN #${marathonStats.runNumber} COMPLETE: ${formatScore(summary.score)} pts · W${summary.wave} · #${summary.stateHash}`,
+      'boss'
+    );
+
+    // Zero-Downtime Auto-Restart in Broadcast Studio Mode!
+    if (isBroadcastMode) {
+      closeAllDialogs();
+      clearBroadcastRestartTimer();
+      broadcastRestartRemaining = BROADCAST_RESTART_SECONDS;
+      if (bcGoRun) bcGoRun.textContent = `RUN #${marathonStats.runNumber}`;
+      if (bcGoScore) bcGoScore.textContent = formatScore(summary.score);
+      if (bcGoWave) bcGoWave.textContent = `W${summary.wave} · L${summary.loopCount || 1}`;
+      if (bcGoKills) bcGoKills.textContent = formatScore(summary.kills);
+      if (bcGoHash) bcGoHash.textContent = String(summary.stateHash || '00000000');
+      if (bcGoCountdown) {
+        bcGoCountdown.textContent = `AUTO-DEPLOYING NEXT RUN IN ${broadcastRestartRemaining}s…`;
+      }
+      if (broadcastGameOverBanner) {
+        broadcastGameOverBanner.hidden = false;
+      }
+
+      document.title = `Run #${marathonStats.runNumber} Complete | AETHER RIFT LIVE`;
+      broadcastRestartInterval = window.setInterval(() => {
+        broadcastRestartRemaining -= 1;
+        if (broadcastRestartRemaining <= 0) {
+          clearBroadcastRestartTimer();
+          startRun({
+            mode: 'arcade',
+            difficulty: currentRunConfig.difficulty,
+            agentMode: true,
+          });
+        } else if (bcGoCountdown) {
+          bcGoCountdown.textContent = `AUTO-DEPLOYING NEXT RUN IN ${broadcastRestartRemaining}s…`;
+        }
+      }, 1000);
+      return;
+    }
+
     goScore.textContent = formatScore(summary.score);
-    goWave.textContent = `Wave ${summary.wave}`;
+    goWave.textContent = `Wave ${summary.wave} · Loop ${formatLoopRoman(summary.loopCount)}`;
     goKills.textContent = formatScore(summary.kills);
     goCombo.textContent = formatCombo(summary.maxCombo);
     goGrazes.textContent = formatScore(summary.grazeCount);
@@ -832,7 +2845,7 @@ function initApp() {
     goRecordBadge.hidden = false;
     goRecordBadge.textContent = isTopRecord ? 'NEW #1 HIGH SCORE' : 'SAVED TO HALL OF FAME';
 
-    document.title = `Run Complete (${formatScore(summary.score)}) | AETHER RIFT`;
+    document.title = `Run Complete (${formatScore(summary.score)}) | AETHER RIFT v2.0`;
     announce(
       `Game over. Final score ${formatScore(summary.score)}, reached Wave ${summary.wave}, deterministic hash ${summary.stateHash}.`
     );
@@ -842,7 +2855,7 @@ function initApp() {
     }
   }
 
-  // --- Replay Verification & Live Ghost Playback ---
+  // --- Replay Verification & Live Ghost Playback (AR2. + AR1.) ---
   function setReplaySpeed(nextSpeed) {
     const speed = [1, 2, 4].includes(nextSpeed) ? nextSpeed : 1;
     replaySpeed = speed;
@@ -855,37 +2868,6 @@ function initApp() {
   function updateReplayVerificationBadge(state, text) {
     replayVerifyBadge.dataset.state = state;
     replayVerifyBadge.textContent = text;
-  }
-
-  function applyReplayUpgradeAtExactTick() {
-    if (!activeSim || !replayPlayer || activeSim.status !== 'upgrade_draft') {
-      return { applied: false, ok: true };
-    }
-    const exactTick = activeSim.tick;
-    if (replayConsumedUpgradeTicks.has(exactTick)) {
-      return { applied: false, ok: true };
-    }
-    const rawChoice = replayPlayer.getUpgradeForTick(exactTick);
-    if (rawChoice === null || rawChoice === undefined) {
-      return { applied: false, ok: true };
-    }
-    const choiceIdx =
-      typeof rawChoice === 'number'
-        ? rawChoice
-        : rawChoice && typeof rawChoice.index === 'number'
-          ? rawChoice.index
-          : -1;
-    replayConsumedUpgradeTicks.add(exactTick);
-    tickEvents.length = 0;
-    const applied = chooseUpgrade(activeSim, choiceIdx, tickEvents);
-    if (!applied) {
-      replayHadError = true;
-      return { applied: true, ok: false };
-    }
-    for (let i = 0; i < tickEvents.length; i++) {
-      frameEvents.push(tickEvents[i]);
-    }
-    return { applied: true, ok: true };
   }
 
   function finishReplayPlayback() {
@@ -945,11 +2927,7 @@ function initApp() {
     try {
       const t0 = performance.now();
       decoded = decodeReplay(trimmed);
-      verified = verifyReplay(trimmed, {
-        createSimulation,
-        stepSimulation,
-        chooseUpgrade,
-      });
+      verified = verifyReplay(trimmed, replayEngineApi);
       verifyWallMs = performance.now() - t0;
     } catch (err) {
       return {
@@ -979,6 +2957,8 @@ function initApp() {
     }
 
     audio.unlock();
+    clearAIDraftTimers();
+    clearBroadcastRestartTimer();
     closeAllDialogs();
 
     activeSim = createSimulation({
@@ -996,10 +2976,10 @@ function initApp() {
     replayPaused = false;
     replayFinished = false;
     replayFrameIndex = 0;
-    replayConsumedUpgradeTicks = new Set();
     replayHadError = false;
     pausedByInfoDialog = false;
     pendingEvents.length = 0;
+    lastAITelemetry = null;
 
     setReplaySpeed(1);
     appPhase = 'replay';
@@ -1028,7 +3008,7 @@ function initApp() {
     syncHud(activeSim);
     syncHudActionAvailability();
 
-    document.title = `Ghost Replay | AETHER RIFT`;
+    document.title = `Ghost Replay | AETHER RIFT v2.0`;
     announce(
       `Replay playback started. ${statusLabel} hash ${verified.finalHash}, ${totalTicks} ticks.`
     );
@@ -1059,6 +3039,7 @@ function initApp() {
     replayCodeInput.removeAttribute('aria-invalid');
     const isValid = Boolean(result.valid);
     const label = result.statusLabel || (isValid ? 'VALIDATED' : 'MISMATCH');
+    const fmtTag = result.decoded?.version === 1 ? 'AR1' : 'AR2';
     rvStatusBadge.dataset.state = isValid ? 'verified' : 'mismatch';
     rvStatusBadge.textContent = label;
     rvElapsed.textContent =
@@ -1070,12 +3051,12 @@ function initApp() {
     if (!isValid) {
       rvMessage.textContent = result.expectedHash
         ? `Expected hash ${result.expectedHash}, but deterministic simulation produced ${result.finalHash}.`
-        : 'Replay decoded, but deterministic simulation flagged an error or divergence.';
+        : result.error || 'Replay decoded, but deterministic simulation flagged an error or divergence.';
     } else if (result.expectedHash) {
-      rvMessage.textContent = 'Deterministic headless simulation matched the original run state hash.';
+      rvMessage.textContent = `Deterministic ${fmtTag} headless simulation matched the original run state hash.`;
     } else {
       rvMessage.textContent =
-        'External AR1 checksum and deterministic headless simulation validated cleanly.';
+        `External ${fmtTag} checksum and deterministic headless simulation validated cleanly.`;
     }
 
     rvMetrics.hidden = false;
@@ -1153,12 +3134,14 @@ function initApp() {
     });
   }
 
-  // --- Info Dialog Helpers (Pause active run/replay cleanly while inspecting Help/Ranks/Replay) ---
+  // --- Info Dialog Helpers ---
   function openModalByName(nameOrId) {
     const normalized = String(nameOrId || '').replace(/^dialog-/, '');
     const map = {
       pause: dialogPause,
       upgrade: dialogUpgrade,
+      anomaly: dialogAnomaly,
+      codex: dialogCodex,
       gameover: dialogGameOver,
       replay: dialogReplay,
       leaderboard: dialogLeaderboard,
@@ -1167,7 +3150,6 @@ function initApp() {
     const target = map[normalized];
     if (!target) return false;
 
-    // Strict phase guards BEFORE mutating pause flags, input state, or open dialogs
     if (target === dialogGameOver) {
       if (appPhase !== 'game_over') return false;
       if (!dialogGameOver.open) {
@@ -1181,6 +3163,14 @@ function initApp() {
         return false;
       }
       openUpgradeDraft();
+      return true;
+    }
+
+    if (target === dialogAnomaly) {
+      if (appPhase !== 'anomaly_event' || activeSim?.status !== 'anomaly_event') {
+        return false;
+      }
+      openAnomalyDialog();
       return true;
     }
 
@@ -1212,6 +3202,8 @@ function initApp() {
 
     if (target === dialogLeaderboard) {
       renderLeaderboard();
+    } else if (target === dialogCodex) {
+      renderLoreCodex();
     } else if (target === dialogReplay) {
       btnLoadLastReplay.disabled = !lastReplayCode;
       replayVerifyResult.hidden = true;
@@ -1231,7 +3223,7 @@ function initApp() {
     if (appPhase === 'playing' && activeSim?.status === 'playing') {
       accumulator = 0;
       lastFrameTime = performance.now();
-      inputController.setEnabled(true);
+      inputController.setEnabled(!aiEnabled);
       if (!settings.muted) {
         audio.resume();
       }
@@ -1255,6 +3247,11 @@ function initApp() {
     return checked ? checked.value : 'standard';
   }
 
+  function getSelectedPilot() {
+    const checked = launchForm.querySelector('input[name="run-pilot"]:checked');
+    return checked ? checked.value : 'human';
+  }
+
   launchForm.addEventListener('change', (e) => {
     if (e.target && e.target.name === 'run-mode') {
       const mode = getSelectedMode();
@@ -1262,6 +3259,8 @@ function initApp() {
       if (mode === 'custom') {
         customSeedInput.focus();
       }
+    } else if (e.target && e.target.name === 'run-pilot') {
+      setAIPilot(getSelectedPilot() === 'ai');
     }
   });
 
@@ -1270,8 +3269,17 @@ function initApp() {
     startRun({
       mode: getSelectedMode(),
       difficulty: getSelectedDifficulty(),
+      fromForm: true,
     });
   });
+
+  btnToggleAi.addEventListener('click', () => {
+    audio.unlock();
+    setAIPilot(!aiEnabled);
+  });
+
+  btnOpenCodex.addEventListener('click', () => openModalByName('codex'));
+  btnStartCodex.addEventListener('click', () => openModalByName('codex'));
 
   btnPause.addEventListener('click', () => {
     if (appPhase === 'playing') {
@@ -1288,6 +3296,20 @@ function initApp() {
   btnStartReplay.addEventListener('click', () => openModalByName('replay'));
   btnStartLeaderboard.addEventListener('click', () => openModalByName('leaderboard'));
   btnStartHelp.addEventListener('click', () => openModalByName('help'));
+
+  btnDraftReroll.addEventListener('click', () => {
+    triggerReroll();
+  });
+
+  for (const filterBtn of codexFilterBtns) {
+    filterBtn.addEventListener('click', () => {
+      codexCategoryFilter = filterBtn.dataset.codexFilter || 'ALL';
+      for (const b of codexFilterBtns) {
+        b.setAttribute('aria-pressed', b === filterBtn ? 'true' : 'false');
+      }
+      renderLoreCodex();
+    });
+  }
 
   btnToggleSound.addEventListener('click', () => {
     audio.unlock();
@@ -1321,6 +3343,24 @@ function initApp() {
     inputController.setAutoFire(settingAutoFire.checked);
   });
 
+  if (settingAgentMode) {
+    settingAgentMode.addEventListener('change', () => {
+      setAIPilot(settingAgentMode.checked);
+    });
+  }
+
+  if (settingAiOverlay) {
+    settingAiOverlay.addEventListener('change', () => {
+      updateSettings({ aiOverlay: settingAiOverlay.checked });
+    });
+  }
+
+  if (settingAiPosture) {
+    settingAiPosture.addEventListener('change', () => {
+      setAIPosture(settingAiPosture.value, '', 20000);
+    });
+  }
+
   settingReducedMotion.addEventListener('change', () => {
     updateSettings({ reducedMotion: settingReducedMotion.checked });
   });
@@ -1349,7 +3389,6 @@ function initApp() {
     }
   });
 
-  // Prevent dismissing upgrade draft without choosing a module
   dialogUpgrade.addEventListener('cancel', (e) => {
     if (activeSim?.status === 'upgrade_draft') {
       e.preventDefault();
@@ -1360,12 +3399,42 @@ function initApp() {
     dialogUpgrade.returnValue = '';
   });
 
-  // Keyboard 1 / 2 / 3 instant upgrade selection while upgrade modal is open
-  window.addEventListener('keydown', (e) => {
-    if (!dialogUpgrade.open || activeSim?.status !== 'upgrade_draft') return;
-    if (e.key === '1' || e.key === '2' || e.key === '3') {
+  dialogAnomaly.addEventListener('cancel', (e) => {
+    if (activeSim?.status === 'anomaly_event') {
       e.preventDefault();
-      triggerUpgradeChoice(Number(e.key) - 1);
+    }
+  });
+
+  dialogAnomaly.addEventListener('close', () => {
+    dialogAnomaly.returnValue = '';
+  });
+
+  dialogCodex.addEventListener('close', () => {
+    dialogCodex.returnValue = '';
+    resumeIfPausedByInfoDialog();
+  });
+
+  // Keyboard shortcuts for Upgrade Draft (1/2/3 pick, R reroll, B banish) & Anomaly (1/2)
+  window.addEventListener('keydown', (e) => {
+    if (dialogUpgrade.open && activeSim?.status === 'upgrade_draft') {
+      if (e.key === '1' || e.key === '2' || e.key === '3') {
+        e.preventDefault();
+        triggerUpgradeChoice(Number(e.key) - 1);
+      } else if ((e.key === 'r' || e.key === 'R') && !e.repeat) {
+        e.preventDefault();
+        triggerReroll();
+      } else if ((e.key === 'b' || e.key === 'B') && !e.repeat) {
+        e.preventDefault();
+        triggerBanish(focusedDraftIndex);
+      }
+      return;
+    }
+
+    if (dialogAnomaly.open && activeSim?.status === 'anomaly_event') {
+      if (e.key === '1' || e.key === '2') {
+        e.preventDefault();
+        triggerAnomalyChoice(Number(e.key) - 1);
+      }
     }
   });
 
@@ -1428,7 +3497,7 @@ function initApp() {
       }
     }
     goCopyStatus.textContent = copied
-      ? 'Replay code copied to clipboard.'
+      ? 'AR2 replay code copied to clipboard.'
       : 'Select the code above and press Ctrl+C / Cmd+C to copy.';
     announce(goCopyStatus.textContent);
   });
@@ -1471,7 +3540,6 @@ function initApp() {
   btnReplayPause.addEventListener('click', () => {
     if (appPhase !== 'replay') return;
     if (replayFinished && replayExpectedVerify && replayPlayer) {
-      // Restart playback from tick 0 preserving expected hash context
       const code = activeReplayCode || replayCodeInput.value.trim() || lastReplayCode;
       if (code) {
         loadReplayCode(code, {
@@ -1496,8 +3564,12 @@ function initApp() {
     announce('Exited replay playback.');
   });
 
-  // --- Visibility Auto-Pause ---
+  // --- Visibility Auto-Pause (disabled during Broadcast/Capture for 24/7 headless streaming!) ---
   document.addEventListener('visibilitychange', () => {
+    if (isBroadcastMode || isCaptureMode) {
+      lastFrameTime = performance.now();
+      return;
+    }
     if (document.visibilityState === 'hidden') {
       audio.suspend();
       if (appPhase === 'playing' && activeSim?.status === 'playing' && !getOpenDialog()) {
@@ -1517,27 +3589,52 @@ function initApp() {
     });
   }
 
-  // --- Event Announcements during Live Play ---
+  // --- Event Announcements & Tactical Feed during Live Play ---
   function announceNotableEvents(events, sim) {
-    for (let i = 0; i < events.length; i++) {
+    for (let i = 0; i < events.length; i += 1) {
       const ev = events[i];
+      if (!ev || !ev.type) continue;
+
       if (ev.type === 'boss_spawn') {
-        announce(`Warning: ${sim.boss?.name || 'The Singularity Architect'} has entered the arena.`);
+        const bName = sim.boss?.name || ev.name || 'APEX ENTITY';
+        announce(`Warning: ${bName} has entered the arena.`);
+        pushTacticalFeed(`APEX BREACH: ${bName} deployed!`, 'boss');
+        sendBridgeMessage({ type: 'event', eventType: 'boss_spawn', name: bName, wave: sim.wave });
       } else if (ev.type === 'boss_phase') {
         announce(`Boss entered Phase ${ev.value || sim.boss?.phase || 2}.`);
       } else if (ev.type === 'boss_kill') {
-        announce('Singularity Architect destroyed.');
+        const bName = ev.name || sim.biome?.bossName || 'Apex Boss';
+        announce(`${bName} destroyed.`);
+        sendBridgeMessage({ type: 'event', eventType: 'boss_kill', name: bName, wave: sim.wave });
+      } else if (ev.type === 'biome_shift') {
+        const bName = sim.biome?.name || ev.name || 'NEW SECTOR';
+        pushTacticalFeed(`SECTOR JUMP: ${bName} (Loop ${formatLoopRoman(sim.loopCount)}).`, 'info');
+        sendBridgeMessage({
+          type: 'event',
+          eventType: 'biome_shift',
+          biome: bName,
+          loopCount: sim.loopCount,
+          wave: sim.wave,
+        });
       } else if (ev.type === 'wave_start' && sim.wave > 1) {
-        document.title = `Wave ${sim.wave} | AETHER RIFT`;
+        document.title = `Wave ${sim.wave} | AETHER RIFT v2.0`;
+      }
+    }
+
+    if (aiEnabled) {
+      const callout = generateLiveCommentary(events, sim, aiPilot);
+      if (callout) {
+        pushTacticalFeed(callout, 'info');
       }
     }
   }
 
-  // --- Main Fixed-Timestep Simulation & Render Loop ---
+  // --- Main Fixed-Timestep Simulation & Render Step ---
   const frameEvents = [];
   const tickEvents = [];
 
-  function frameLoop(now) {
+  function tickAndRender(now) {
+    lastTickLoopWallMs = now;
     const rawDt = Math.max(0, (now - lastFrameTime) / 1000);
     lastFrameTime = now;
     const dt = Math.min(rawDt, MAX_FRAME_DT);
@@ -1565,19 +3662,39 @@ function initApp() {
         ticksRan < MAX_STEPS_PER_FRAME &&
         activeSim.status === 'playing'
       ) {
-        const input = inputController.sampleInput(activeSim.player.x, activeSim.player.y);
+        let input;
+        if (aiEnabled) {
+          const aiFrame = computeAIInput(activeSim, aiPilot);
+          lastAITelemetry = aiFrame.telemetry;
+          input = aiFrame;
+
+          // Autonomous Brain-2 posture adaptation when no external bridge/user override is locked
+          if (
+            activeSim.tick - lastAutoPostureTick >= 90 &&
+            Date.now() >= externalPostureLockUntil &&
+            aiFrame.telemetry?.desiredPosture &&
+            aiFrame.telemetry.desiredPosture !== aiPilot.posture
+          ) {
+            lastAutoPostureTick = activeSim.tick;
+            setPilotPosture(aiPilot, aiFrame.telemetry.desiredPosture);
+            syncAiButtonUI();
+          }
+        } else {
+          input = inputController.sampleInput(activeSim.player.x, activeSim.player.y);
+        }
+
         if (recorder) {
           recorder.recordTick(input);
         }
 
         tickEvents.length = 0;
         stepSimulation(activeSim, input, tickEvents);
-        for (let i = 0; i < tickEvents.length; i++) {
+        for (let i = 0; i < tickEvents.length; i += 1) {
           frameEvents.push(tickEvents[i]);
         }
 
         accumulator -= FIXED_DT;
-        ticksRan++;
+        ticksRan += 1;
       }
 
       if (ticksRan >= MAX_STEPS_PER_FRAME && accumulator > FIXED_DT) {
@@ -1588,11 +3705,14 @@ function initApp() {
 
       if (frameEvents.length > 0) {
         audio.processEvents(frameEvents, activeSim);
+        syncLoreUnlocksFromSim(activeSim, frameEvents);
         announceNotableEvents(frameEvents, activeSim);
       }
       audio.updateAmbience(activeSim);
 
-      if (activeSim.status === 'upgrade_draft') {
+      if (activeSim.status === 'anomaly_event') {
+        openAnomalyDialog();
+      } else if (activeSim.status === 'upgrade_draft') {
         openUpgradeDraft();
       } else if (activeSim.status === 'game_over') {
         handleGameOver();
@@ -1610,56 +3730,27 @@ function initApp() {
       const tSimStart = performance.now();
 
       while (accumulator >= FIXED_DT && ticksRan < maxReplaySteps && !replayFinished) {
-        if (activeSim.status === 'game_over') {
-          finishReplayPlayback();
-          break;
-        }
-
-        if (activeSim.status === 'upgrade_draft') {
-          const pre = applyReplayUpgradeAtExactTick();
-          if (!pre.ok) {
-            finishReplayPlayback();
-            break;
-          }
-          if (!pre.applied) {
-            finishReplayPlayback();
-            break;
-          }
-        }
-
-        if (activeSim.status === 'game_over' || replayPlayer.isFinished(replayFrameIndex)) {
-          finishReplayPlayback();
-          break;
-        }
-
-        const input = replayPlayer.getInputForTick(replayFrameIndex);
-        if (!input) {
-          finishReplayPlayback();
-          break;
-        }
-
-        tickEvents.length = 0;
-        stepSimulation(activeSim, input, tickEvents);
-        replayFrameIndex += 1;
-        for (let i = 0; i < tickEvents.length; i++) {
+        const stepRes = stepReplayTick(activeSim, replayPlayer, replayEngineApi, {
+          eventsOut: tickEvents,
+        });
+        for (let i = 0; i < tickEvents.length; i += 1) {
           frameEvents.push(tickEvents[i]);
         }
-
-        if (activeSim.status === 'upgrade_draft') {
-          const post = applyReplayUpgradeAtExactTick();
-          if (!post.ok) {
-            finishReplayPlayback();
-            break;
-          }
+        if (!stepRes.ok) {
+          replayHadError = true;
+          finishReplayPlayback();
+          break;
+        }
+        if (stepRes.stepped) {
+          replayFrameIndex = activeSim.tick;
+        }
+        if (stepRes.finished || !stepRes.stepped || activeSim.status === 'game_over') {
+          finishReplayPlayback();
+          break;
         }
 
         accumulator -= FIXED_DT;
-        ticksRan++;
-
-        if (activeSim.status === 'game_over' || replayPlayer.isFinished(replayFrameIndex)) {
-          finishReplayPlayback();
-          break;
-        }
+        ticksRan += 1;
       }
 
       if (ticksRan >= maxReplaySteps && accumulator > FIXED_DT) {
@@ -1712,15 +3803,45 @@ function initApp() {
       showTelemetry: Boolean(settings.showTelemetry),
       isReplay: appPhase === 'replay',
       replaySpeed,
+      aiTelemetry: isAIOverlayActive() ? lastAITelemetry : null,
+      showAiOverlay: isAIOverlayActive(),
+      aiOverlay: isAIOverlayActive(),
+      isBroadcast: isBroadcastMode,
     });
     perfStats.renderMs = Number((performance.now() - tRenderStart).toFixed(2));
 
+    if (captureActive) {
+      renderBroadcastCaptureComposite(renderSim);
+    }
+
     syncHud(renderSim);
 
+    // Send 4 Hz telemetry snapshots over local broadcast bridge when connected
+    if (bridgeConnected && now - lastBridgeSnapshotMs >= 250) {
+      lastBridgeSnapshotMs = now;
+      sendBridgeMessage({
+        type: 'snapshot',
+        snapshot: getBroadcastSnapshot(),
+      });
+    }
+  }
+
+  function frameLoop(now) {
+    tickAndRender(now);
     requestAnimationFrame(frameLoop);
   }
 
-  // --- E2E & Inspection Public API ---
+  // Headless Chrome rAF throttling watchdog when ?broadcast=1 or ?capture=1
+  if (isBroadcastMode || isCaptureMode) {
+    window.setInterval(() => {
+      const now = performance.now();
+      if (now - lastTickLoopWallMs >= 32) {
+        tickAndRender(now);
+      }
+    }, 16);
+  }
+
+  // --- E2E & Broadcast Public API ---
   function getStateSummary() {
     const simSummary = activeSim ? getSimulationSummary(activeSim) : null;
     const openDialog = getOpenDialog();
@@ -1734,6 +3855,16 @@ function initApp() {
         grazeCount: 0,
         hp: 0,
         maxHp: 0,
+        aegisShield: 0,
+        rerolls: 0,
+        banishes: 0,
+        biomeIndex: 0,
+        biomeId: 'accretion_rim',
+        biomeName: 'ACCRETION RIM',
+        loopCount: 1,
+        synergies: [],
+        pacts: [],
+        ascensionLevel: 0,
         status: 'idle',
         seed: currentRunConfig.seed,
         difficulty: currentRunConfig.difficulty,
@@ -1748,6 +3879,11 @@ function initApp() {
       autoFire: inputController.isAutoFire(),
       reducedMotion: effectiveReducedMotion(),
       showTelemetry: Boolean(settings.showTelemetry),
+      aiEnabled,
+      aiPosture: aiPilot.posture,
+      broadcastMode: isBroadcastMode,
+      unlockedLoreCount: unlockedLoreSet.size,
+      captureActive,
     };
   }
 
@@ -1769,7 +3905,19 @@ function initApp() {
     loadReplayCode,
     startRun,
     triggerUpgradeChoice,
+    triggerReroll,
+    triggerBanish,
+    triggerAnomalyChoice,
     openDialog: openModalByName,
+    setAIPilot,
+    setAIPosture,
+    getAITelemetry,
+    getBroadcastSnapshot,
+    pushExternalDecision,
+    pushChatOverlay,
+    startBroadcastCapture,
+    stopBroadcastCapture,
+    getAudioStream: () => (typeof audio.getMediaStream === 'function' ? audio.getMediaStream() : null),
   };
 
   // --- PWA Service Worker Registration ---
@@ -1799,7 +3947,36 @@ function initApp() {
   // --- Bootstrap Initial State ---
   applySettingsToRuntime();
   syncAutoFireIndicators(false);
-  showTitleScreen();
+  renderBroadcastFeed();
+  renderBroadcastChat();
+
+  if (bridgeUrlParam) {
+    connectBroadcastBridge(bridgeUrlParam);
+  }
+
+  if (isBroadcastMode) {
+    document.body.dataset.broadcast = 'true';
+    broadcastSidebar.hidden = false;
+    aiEnabled = true;
+    syncAiButtonUI();
+    handleResize();
+    audio.unlock();
+    startRun({
+      mode: currentRunConfig.mode,
+      difficulty: currentRunConfig.difficulty,
+      seed: urlSeedParam || undefined,
+      agentMode: true,
+    });
+    if (isCaptureMode && (mediaUrlParam || bridgeUrlParam) && !captureActive) {
+      startBroadcastCapture(mediaUrlParam || deriveMediaWsUrl(bridgeUrlParam));
+    }
+  } else {
+    showTitleScreen();
+    if (urlAgentMode) {
+      setAIPilot(true);
+    }
+  }
+
   requestAnimationFrame(frameLoop);
 }
 

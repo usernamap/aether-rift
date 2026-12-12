@@ -47,6 +47,8 @@ function hasOpenModalDialog() {
  * @param {() => void} [callbacks.onPause]
  * @param {() => void} [callbacks.onTelemetryToggle]
  * @param {(enabled: boolean) => void} [callbacks.onAutoFireChange]
+ * @param {() => void} [callbacks.onAIToggle]
+ * @param {() => void} [callbacks.onCyclePosture]
  * @param {() => void} [callbacks.onFirstGesture]
  */
 export function createInputController(canvas, renderer, touchControlsEl = null, callbacks = {}) {
@@ -183,6 +185,28 @@ export function createInputController(canvas, renderer, touchControlsEl = null, 
     }
 
     if (!enabled) {
+      if (e.code === 'KeyI' && !e.repeat && typeof callbacks.onAIToggle === 'function') {
+        e.preventDefault();
+        callbacks.onAIToggle();
+      } else if (e.code === 'KeyV' && !e.repeat && typeof callbacks.onCyclePosture === 'function') {
+        e.preventDefault();
+        callbacks.onCyclePosture();
+      } else if ((e.code === 'KeyP' || e.code === 'Escape') && !e.repeat && typeof callbacks.onPause === 'function') {
+        e.preventDefault();
+        callbacks.onPause();
+      }
+      return;
+    }
+
+    if (e.code === 'KeyI' && !e.repeat && typeof callbacks.onAIToggle === 'function') {
+      e.preventDefault();
+      callbacks.onAIToggle();
+      return;
+    }
+
+    if (e.code === 'KeyV' && !e.repeat && typeof callbacks.onCyclePosture === 'function') {
+      e.preventDefault();
+      callbacks.onCyclePosture();
       return;
     }
 
@@ -559,6 +583,10 @@ export function createInputController(canvas, renderer, touchControlsEl = null, 
     };
   }
 
+  function isEnabled() {
+    return enabled;
+  }
+
   function isTouchActive() {
     return touchActive;
   }
@@ -578,6 +606,7 @@ export function createInputController(canvas, renderer, touchControlsEl = null, 
   return {
     sampleInput,
     setEnabled,
+    isEnabled,
     isTouchActive,
     isAutoFire,
     setAutoFire,

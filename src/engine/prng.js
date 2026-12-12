@@ -105,7 +105,45 @@ function statusToCode(status) {
   if (status === 'playing') return 1;
   if (status === 'upgrade_draft') return 2;
   if (status === 'game_over') return 3;
+  if (status === 'anomaly_event') return 4;
   return 0;
+}
+
+function hashOptionalString(h, str) {
+  if (typeof str === 'string' && str.length > 0) {
+    return fnv1a32Step(h, hashStringToSeed(str));
+  }
+  return fnv1a32Step(h, 0);
+}
+
+function hashStringList(h, list) {
+  if (!Array.isArray(list) || list.length === 0) {
+    return fnv1a32Step(h, 0);
+  }
+  let out = fnv1a32Step(h, list.length | 0);
+  for (let i = 0; i < list.length; i++) {
+    out = hashOptionalString(out, String(list[i] ?? ''));
+  }
+  return out;
+}
+
+function hashCountMap(h, map) {
+  if (!map || typeof map !== 'object') {
+    return fnv1a32Step(h, 0);
+  }
+  const keys = Object.keys(map);
+  if (keys.length === 0) {
+    return fnv1a32Step(h, 0);
+  }
+  keys.sort();
+  let out = fnv1a32Step(h, keys.length | 0);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const v = map[k];
+    out = hashOptionalString(out, k);
+    out = fnv1a32Step(out, (typeof v === 'number' && Number.isFinite(v) ? v : 0) | 0);
+  }
+  return out;
 }
 
 /**
@@ -259,6 +297,63 @@ export function computeStateHash(sim) {
       }
     } else {
       h = fnv1a32Step(h, 0);
+    }
+  } else {
+    h = fnv1a32Step(h, 0);
+  }
+
+  // V2 state extensions (gracefully defaulting to 0 when absent for V1 compatibility)
+  const rerolls =
+    sim.rerolls !== undefined
+      ? sim.rerolls
+      : player && player.rerolls !== undefined
+        ? player.rerolls
+        : 0;
+  const banishes =
+    sim.banishes !== undefined
+      ? sim.banishes
+      : player && player.banishes !== undefined
+        ? player.banishes
+        : 0;
+  const synergies =
+    player && Array.isArray(player.synergies)
+      ? player.synergies
+      : Array.isArray(sim.activeSynergies)
+        ? sim.activeSynergies
+        : null;
+  const pacts =
+    player && Array.isArray(player.pacts)
+      ? player.pacts
+      : Array.isArray(sim.activePacts)
+        ? sim.activePacts
+        : null;
+  const ascensions = player && player.ascensions ? player.ascensions : null;
+
+  h = fnv1a32Step(h, sim.biomeIndex | 0);
+  h = fnv1a32Step(h, sim.loopCount | 0);
+  h = fnv1a32Step(h, rerolls | 0);
+  h = fnv1a32Step(h, banishes | 0);
+  h = hashOptionalString(h, sim.activeMutator && sim.activeMutator.id);
+  h = hashStringList(h, synergies);
+  h = hashStringList(h, pacts);
+  h = hashCountMap(h, ascensions);
+  h = fnv1a32Step(h, sim.ascensionLevel | 0);
+  h = hashOptionalString(h, sim.pendingAnomaly && sim.pendingAnomaly.id);
+  h = fnv1a32Step(h, (player && player.aegisShield) | 0);
+  h = hashStringList(h, player && player.banishedIds);
+
+  const hazards = sim.hazards;
+  if (Array.isArray(hazards) && hazards.length > 0) {
+    h = fnv1a32Step(h, hazards.length | 0);
+    for (let i = 0; i < hazards.length; i++) {
+      const hz = hazards[i];
+      if (!hz) continue;
+      h = fnv1a32Step(h, hz.id | 0);
+      h = hashOptionalString(h, hz.kind);
+      h = fnv1a32Step(h, quantize(hz.x));
+      h = fnv1a32Step(h, quantize(hz.y));
+      h = fnv1a32Step(h, hz.state === 'active' ? 2 : hz.state === 'telegraph' ? 1 : 0);
+      h = fnv1a32Step(h, quantize(hz.timer));
     }
   } else {
     h = fnv1a32Step(h, 0);

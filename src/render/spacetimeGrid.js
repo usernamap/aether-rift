@@ -21,6 +21,209 @@ const TIER_STYLES_CHRONO = [
   { color: 'rgba(232, 166, 255, 0.84)', width: 1.7 },
 ];
 
+// Cached biome theme bundles (zero per-frame string/object allocations!)
+const BIOME_THEME_CACHE = new Map();
+
+function parseHex(hex, fallback) {
+  if (typeof hex !== 'string') return fallback;
+  let clean = hex.trim();
+  if (clean.startsWith('#')) clean = clean.slice(1);
+  if (clean.length === 3) {
+    clean = clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2];
+  }
+  if (clean.length !== 6) return fallback;
+  const num = parseInt(clean, 16);
+  if (Number.isNaN(num)) return fallback;
+  return {
+    r: (num >> 16) & 255,
+    g: (num >> 8) & 255,
+    b: num & 255,
+  };
+}
+
+function mixRgb(a, b, t) {
+  return {
+    r: Math.round(a.r + (b.r - a.r) * t),
+    g: Math.round(a.g + (b.g - a.g) * t),
+    b: Math.round(a.b + (b.b - a.b) * t),
+  };
+}
+
+function rgbaStr(rgb, alpha) {
+  return `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha})`;
+}
+
+const WHITE_RGB = { r: 255, g: 255, b: 255 };
+const DEFAULT_PRIMARY_RGB = { r: 56, g: 249, b: 255 };
+const DEFAULT_SECONDARY_RGB = { r: 28, g: 61, b: 122 };
+const DEFAULT_ACCENT2_RGB = { r: 181, g: 107, b: 255 };
+
+// Pre-baked signature themes for the 5 V2 Cosmic Biomes
+const PRESET_BIOME_THEMES = {
+  accretion_rim: {
+    id: 'accretion_rim',
+    character: 'crosshair',
+    normal: TIER_STYLES_NORMAL,
+    chrono: TIER_STYLES_CHRONO,
+    reducedBase: 'rgba(64, 128, 210, 0.12)',
+    reducedBaseChrono: 'rgba(84, 186, 245, 0.16)',
+    reducedWarp: 'rgba(92, 206, 255, 0.28)',
+    markerNormal: 'rgba(92, 168, 255, 0.20)',
+    markerChrono: 'rgba(128, 224, 255, 0.26)',
+    nodePos: 'rgba(155, 248, 255, 0.72)',
+    nodeNeg: 'rgba(255, 148, 232, 0.75)',
+  },
+  solar_corona: {
+    id: 'solar_corona',
+    character: 'flare',
+    normal: [
+      { color: 'rgba(176, 68, 44, 0.16)', width: 0.9 },
+      { color: 'rgba(255, 138, 61, 0.38)', width: 1.2 },
+      { color: 'rgba(255, 214, 110, 0.80)', width: 1.65 },
+      { color: 'rgba(255, 86, 64, 0.42)', width: 1.25 },
+      { color: 'rgba(255, 184, 96, 0.84)', width: 1.7 },
+    ],
+    chrono: [
+      { color: 'rgba(206, 138, 120, 0.18)', width: 0.95 },
+      { color: 'rgba(255, 188, 124, 0.45)', width: 1.25 },
+      { color: 'rgba(255, 240, 178, 0.86)', width: 1.7 },
+      { color: 'rgba(164, 194, 255, 0.44)', width: 1.25 },
+      { color: 'rgba(220, 244, 255, 0.84)', width: 1.7 },
+    ],
+    reducedBase: 'rgba(178, 82, 52, 0.13)',
+    reducedBaseChrono: 'rgba(218, 152, 118, 0.17)',
+    reducedWarp: 'rgba(255, 154, 84, 0.30)',
+    markerNormal: 'rgba(255, 168, 88, 0.22)',
+    markerChrono: 'rgba(255, 218, 148, 0.26)',
+    nodePos: 'rgba(255, 224, 132, 0.78)',
+    nodeNeg: 'rgba(255, 112, 86, 0.78)',
+  },
+  quantum_lattice: {
+    id: 'quantum_lattice',
+    character: 'hex',
+    normal: [
+      { color: 'rgba(32, 136, 118, 0.16)', width: 0.9 },
+      { color: 'rgba(46, 242, 184, 0.38)', width: 1.2 },
+      { color: 'rgba(154, 255, 220, 0.80)', width: 1.65 },
+      { color: 'rgba(84, 224, 255, 0.38)', width: 1.2 },
+      { color: 'rgba(166, 255, 200, 0.82)', width: 1.65 },
+    ],
+    chrono: [
+      { color: 'rgba(66, 190, 186, 0.20)', width: 0.95 },
+      { color: 'rgba(92, 248, 222, 0.46)', width: 1.25 },
+      { color: 'rgba(196, 255, 240, 0.86)', width: 1.7 },
+      { color: 'rgba(130, 210, 255, 0.44)', width: 1.25 },
+      { color: 'rgba(210, 248, 255, 0.84)', width: 1.7 },
+    ],
+    reducedBase: 'rgba(40, 148, 126, 0.13)',
+    reducedBaseChrono: 'rgba(84, 206, 198, 0.17)',
+    reducedWarp: 'rgba(72, 240, 192, 0.30)',
+    markerNormal: 'rgba(56, 232, 182, 0.22)',
+    markerChrono: 'rgba(130, 248, 224, 0.28)',
+    nodePos: 'rgba(154, 255, 224, 0.78)',
+    nodeNeg: 'rgba(104, 238, 255, 0.76)',
+  },
+  cryo_nebula: {
+    id: 'cryo_nebula',
+    character: 'frost',
+    normal: [
+      { color: 'rgba(92, 88, 178, 0.16)', width: 0.9 },
+      { color: 'rgba(156, 216, 255, 0.38)', width: 1.2 },
+      { color: 'rgba(220, 244, 255, 0.82)', width: 1.65 },
+      { color: 'rgba(194, 140, 255, 0.40)', width: 1.2 },
+      { color: 'rgba(232, 196, 255, 0.82)', width: 1.65 },
+    ],
+    chrono: [
+      { color: 'rgba(116, 152, 230, 0.20)', width: 0.95 },
+      { color: 'rgba(176, 228, 255, 0.48)', width: 1.25 },
+      { color: 'rgba(238, 250, 255, 0.88)', width: 1.7 },
+      { color: 'rgba(202, 162, 255, 0.46)', width: 1.25 },
+      { color: 'rgba(240, 216, 255, 0.86)', width: 1.7 },
+    ],
+    reducedBase: 'rgba(102, 112, 192, 0.13)',
+    reducedBaseChrono: 'rgba(146, 198, 248, 0.17)',
+    reducedWarp: 'rgba(164, 218, 255, 0.30)',
+    markerNormal: 'rgba(166, 214, 255, 0.22)',
+    markerChrono: 'rgba(210, 238, 255, 0.28)',
+    nodePos: 'rgba(218, 244, 255, 0.78)',
+    nodeNeg: 'rgba(212, 168, 255, 0.78)',
+  },
+  void_singularity: {
+    id: 'void_singularity',
+    character: 'singularity',
+    normal: [
+      { color: 'rgba(138, 42, 128, 0.17)', width: 0.9 },
+      { color: 'rgba(255, 68, 204, 0.38)', width: 1.25 },
+      { color: 'rgba(255, 209, 102, 0.84)', width: 1.7 },
+      { color: 'rgba(255, 184, 78, 0.42)', width: 1.25 },
+      { color: 'rgba(255, 116, 224, 0.84)', width: 1.7 },
+    ],
+    chrono: [
+      { color: 'rgba(156, 86, 188, 0.20)', width: 0.95 },
+      { color: 'rgba(255, 128, 226, 0.46)', width: 1.25 },
+      { color: 'rgba(255, 232, 152, 0.88)', width: 1.7 },
+      { color: 'rgba(146, 220, 255, 0.46)', width: 1.25 },
+      { color: 'rgba(246, 196, 255, 0.86)', width: 1.7 },
+    ],
+    reducedBase: 'rgba(148, 52, 136, 0.13)',
+    reducedBaseChrono: 'rgba(182, 116, 212, 0.17)',
+    reducedWarp: 'rgba(255, 126, 212, 0.30)',
+    markerNormal: 'rgba(255, 204, 112, 0.22)',
+    markerChrono: 'rgba(255, 226, 162, 0.28)',
+    nodePos: 'rgba(255, 214, 118, 0.82)',
+    nodeNeg: 'rgba(255, 112, 224, 0.80)',
+  },
+};
+
+function resolveBiomeTheme(biome) {
+  if (!biome) return PRESET_BIOME_THEMES.accretion_rim;
+  const id = typeof biome.id === 'string' ? biome.id : '';
+  if (id && PRESET_BIOME_THEMES[id]) {
+    return PRESET_BIOME_THEMES[id];
+  }
+
+  const pal = biome.palette || biome;
+  const pHex = pal.gridPrimary || pal.accent || '#38f9ff';
+  const sHex = pal.gridSecondary || '#1c3d7a';
+  const aHex = pal.accentSecondary || pal.accent || '#b56bff';
+  const cacheKey = `${pHex}|${sHex}|${aHex}`;
+
+  let cached = BIOME_THEME_CACHE.get(cacheKey);
+  if (cached) return cached;
+
+  const pRgb = parseHex(pHex, DEFAULT_PRIMARY_RGB);
+  const sRgb = parseHex(sHex, DEFAULT_SECONDARY_RGB);
+  const aRgb = parseHex(aHex, DEFAULT_ACCENT2_RGB);
+  const pBright = mixRgb(pRgb, WHITE_RGB, 0.45);
+  const aBright = mixRgb(aRgb, WHITE_RGB, 0.42);
+  const baseMid = mixRgb(sRgb, pRgb, 0.32);
+
+  cached = {
+    id: id || 'custom',
+    character: 'crosshair',
+    normal: [
+      { color: rgbaStr(baseMid, 0.16), width: 0.9 },
+      { color: rgbaStr(pRgb, 0.38), width: 1.2 },
+      { color: rgbaStr(pBright, 0.80), width: 1.65 },
+      { color: rgbaStr(aRgb, 0.40), width: 1.2 },
+      { color: rgbaStr(aBright, 0.82), width: 1.65 },
+    ],
+    chrono: TIER_STYLES_CHRONO,
+    reducedBase: rgbaStr(baseMid, 0.13),
+    reducedBaseChrono: rgbaStr(pRgb, 0.17),
+    reducedWarp: rgbaStr(pRgb, 0.30),
+    markerNormal: rgbaStr(pRgb, 0.21),
+    markerChrono: rgbaStr(pBright, 0.26),
+    nodePos: rgbaStr(pBright, 0.76),
+    nodeNeg: rgbaStr(aBright, 0.76),
+  };
+
+  if (BIOME_THEME_CACHE.size < 16) {
+    BIOME_THEME_CACHE.set(cacheKey, cached);
+  }
+  return cached;
+}
+
 /**
  * Creates a pre-allocated spacetime distortion mesh spanning the logical arena.
  * Zero per-frame heap allocations during update and draw.
@@ -334,10 +537,103 @@ function classifySegments(grid) {
 }
 
 /**
- * Renders the spacetime mesh in <= 7 batched Canvas draw calls with zero shadowBlur.
+ * Draws biome-specific batched intersection glyphs (1 single stroke call, zero GC).
  */
-export function drawSpacetimeGrid(ctx, grid, chronoRatio = 0, reducedMotion = false) {
+function drawBiomeSectorGlyphs(ctx, grid, theme, chronoRatio) {
+  const { cols, rows, posX, posY } = grid;
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.strokeStyle = chronoRatio > 0.35 ? theme.markerChrono : theme.markerNormal;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+
+  const character = theme.character;
+  if (character === 'hex') {
+    // Quantum Lattice: subtle warped hex-lattice diagonal connectors every 2nd cell
+    for (let r = 1; r < rows - 1; r += 2) {
+      const rowOff = r * cols;
+      const cStart = (r & 2) === 0 ? 1 : 2;
+      for (let c = cStart; c < cols - 1; c += 2) {
+        const idx = rowOff + c;
+        const x = posX[idx];
+        const y = posY[idx];
+        ctx.moveTo(x - 6, y);
+        ctx.lineTo(x - 3, y - 5.2);
+        ctx.lineTo(x + 3, y - 5.2);
+        ctx.lineTo(x + 6, y);
+        ctx.lineTo(x + 3, y + 5.2);
+        ctx.lineTo(x - 3, y + 5.2);
+        ctx.closePath();
+      }
+    }
+  } else if (character === 'frost') {
+    // Cryo Nebula: delicate 6-point crystalline star ticks at major intersections
+    for (let r = 2; r < rows - 1; r += 4) {
+      const rowOff = r * cols;
+      for (let c = 2; c < cols - 1; c += 4) {
+        const idx = rowOff + c;
+        const x = posX[idx];
+        const y = posY[idx];
+        ctx.moveTo(x - 5, y);
+        ctx.lineTo(x + 5, y);
+        ctx.moveTo(x - 2.5, y - 4.3);
+        ctx.lineTo(x + 2.5, y + 4.3);
+        ctx.moveTo(x - 2.5, y + 4.3);
+        ctx.lineTo(x + 2.5, y - 4.3);
+      }
+    }
+  } else if (character === 'flare') {
+    // Solar Corona: angled magnetar X-ticks at major intersections
+    for (let r = 2; r < rows - 1; r += 4) {
+      const rowOff = r * cols;
+      for (let c = 2; c < cols - 1; c += 4) {
+        const idx = rowOff + c;
+        const x = posX[idx];
+        const y = posY[idx];
+        ctx.moveTo(x - 4, y - 4);
+        ctx.lineTo(x + 4, y + 4);
+        ctx.moveTo(x - 4, y + 4);
+        ctx.lineTo(x + 4, y - 4);
+      }
+    }
+  } else if (character === 'singularity') {
+    // Void Singularity: gilded diamond horizon anchors
+    for (let r = 2; r < rows - 1; r += 4) {
+      const rowOff = r * cols;
+      for (let c = 2; c < cols - 1; c += 4) {
+        const idx = rowOff + c;
+        const x = posX[idx];
+        const y = posY[idx];
+        ctx.moveTo(x, y - 5);
+        ctx.lineTo(x + 5, y);
+        ctx.lineTo(x, y + 5);
+        ctx.lineTo(x - 5, y);
+        ctx.closePath();
+      }
+    }
+  } else {
+    // Accretion Rim default: crisp relativistic crosshairs every 4 cells
+    for (let r = 2; r < rows - 1; r += 4) {
+      const rowOff = r * cols;
+      for (let c = 2; c < cols - 1; c += 4) {
+        const idx = rowOff + c;
+        const x = posX[idx];
+        const y = posY[idx];
+        ctx.moveTo(x - 4, y);
+        ctx.lineTo(x + 4, y);
+        ctx.moveTo(x, y - 4);
+        ctx.lineTo(x, y + 4);
+      }
+    }
+  }
+  ctx.stroke();
+}
+
+/**
+ * Renders the biome-reactive spacetime mesh in <= 7 batched Canvas draw calls with zero shadowBlur.
+ */
+export function drawSpacetimeGrid(ctx, grid, chronoRatio = 0, reducedMotion = false, biome = null) {
   const { cols, rows, posX, posY, strain, polarity, hTier, vTier, tierCounts } = grid;
+  const theme = resolveBiomeTheme(biome);
 
   ctx.save();
   ctx.lineCap = 'butt';
@@ -345,9 +641,7 @@ export function drawSpacetimeGrid(ctx, grid, chronoRatio = 0, reducedMotion = fa
 
   if (reducedMotion) {
     // Clean, calm low-contrast static/gently-curved grid without vibrant flashing
-    ctx.strokeStyle = chronoRatio > 0.25
-      ? 'rgba(84, 186, 245, 0.16)'
-      : 'rgba(64, 128, 210, 0.12)';
+    ctx.strokeStyle = chronoRatio > 0.25 ? theme.reducedBaseChrono : theme.reducedBase;
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (let r = 0; r < rows; r++) {
@@ -368,7 +662,7 @@ export function drawSpacetimeGrid(ctx, grid, chronoRatio = 0, reducedMotion = fa
 
     // Subtle static accent for warped well zones
     if (tierCounts[1] + tierCounts[2] + tierCounts[3] + tierCounts[4] > 0) {
-      ctx.strokeStyle = 'rgba(92, 206, 255, 0.28)';
+      ctx.strokeStyle = theme.reducedWarp;
       ctx.lineWidth = 1.25;
       ctx.beginPath();
       let hi = 0;
@@ -400,7 +694,7 @@ export function drawSpacetimeGrid(ctx, grid, chronoRatio = 0, reducedMotion = fa
     return;
   }
 
-  const styles = chronoRatio > 0.35 ? TIER_STYLES_CHRONO : TIER_STYLES_NORMAL;
+  const styles = chronoRatio > 0.35 ? theme.chrono : theme.normal;
 
   // Draw Tier 0 in normal blend mode, then high-energy Tiers 1..4 in additive 'lighter' mode
   for (let tier = 0; tier < 5; tier++) {
@@ -441,37 +735,19 @@ export function drawSpacetimeGrid(ctx, grid, chronoRatio = 0, reducedMotion = fa
     ctx.stroke();
   }
 
-  // Subtle major-sector intersection crosshairs every 4 cells for spatial orientation
-  ctx.globalCompositeOperation = 'source-over';
-  ctx.strokeStyle = chronoRatio > 0.35
-    ? 'rgba(128, 224, 255, 0.24)'
-    : 'rgba(92, 168, 255, 0.20)';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  for (let r = 2; r < rows - 1; r += 4) {
-    const rowOff = r * cols;
-    for (let c = 2; c < cols - 1; c += 4) {
-      const idx = rowOff + c;
-      const x = posX[idx];
-      const y = posY[idx];
-      ctx.moveTo(x - 4, y);
-      ctx.lineTo(x + 4, y);
-      ctx.moveTo(x, y - 4);
-      ctx.lineTo(x, y + 4);
-    }
-  }
-  ctx.stroke();
+  // Biome-specific major-sector intersection glyphs for spatial orientation
+  drawBiomeSectorGlyphs(ctx, grid, theme, chronoRatio);
 
   // Luminous vertex nodes at peak spacetime curvature (batched fillRects, additive)
   if (tierCounts[2] + tierCounts[4] > 0) {
     ctx.globalCompositeOperation = 'lighter';
-    ctx.fillStyle = 'rgba(155, 248, 255, 0.72)';
+    ctx.fillStyle = theme.nodePos;
     for (let i = 0; i < grid.count; i++) {
       if (strain[i] > 0.44 && polarity[i] >= -0.05) {
         ctx.fillRect(posX[i] - 1.5, posY[i] - 1.5, 3, 3);
       }
     }
-    ctx.fillStyle = 'rgba(255, 148, 232, 0.75)';
+    ctx.fillStyle = theme.nodeNeg;
     for (let i = 0; i < grid.count; i++) {
       if (strain[i] > 0.44 && polarity[i] < -0.05) {
         ctx.fillRect(posX[i] - 1.5, posY[i] - 1.5, 3, 3);

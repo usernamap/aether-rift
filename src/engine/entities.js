@@ -10,6 +10,64 @@ import {
 export const MAX_BULLETS = 2000;
 export const MAX_ENEMY_BULLETS = 1880;
 export const MAX_WELLS = 6;
+export const MAX_HAZARDS = 12;
+
+export const ENEMY_ARCHETYPES = Object.freeze([
+  'swarm',
+  'sniper',
+  'weaver',
+  'fractal',
+  'juggernaut',
+  'lancer',
+  'prism',
+  'leech',
+]);
+
+export const ELITE_AFFIXES = Object.freeze({
+  PHANTOM: Object.freeze({
+    id: 'PHANTOM',
+    label: 'PHANTOM',
+    color: '#7df9ff',
+    hpMul: 1.55,
+    scoreMul: 2.25,
+    speedMul: 1.15,
+    cadenceMul: 0.92,
+  }),
+  VOLATILE: Object.freeze({
+    id: 'VOLATILE',
+    label: 'VOLATILE',
+    color: '#ff5522',
+    hpMul: 1.6,
+    scoreMul: 2.25,
+    speedMul: 1.04,
+    cadenceMul: 0.95,
+  }),
+  GRAV_BOUND: Object.freeze({
+    id: 'GRAV_BOUND',
+    label: 'GRAV-BOUND',
+    color: '#a855f7',
+    hpMul: 1.8,
+    scoreMul: 2.35,
+    speedMul: 0.96,
+    cadenceMul: 0.95,
+  }),
+  OVERCHARGED: Object.freeze({
+    id: 'OVERCHARGED',
+    label: 'OVERCHARGED',
+    color: '#ffe64d',
+    hpMul: 1.65,
+    scoreMul: 2.4,
+    speedMul: 1.08,
+    cadenceMul: 0.65,
+  }),
+});
+
+export const ELITE_AFFIX_IDS = Object.freeze([
+  'PHANTOM',
+  'VOLATILE',
+  'GRAV_BOUND',
+  'OVERCHARGED',
+]);
 
 const ENEMY_SPECS = Object.freeze({
   swarm: Object.freeze({
@@ -20,6 +78,7 @@ const ENEMY_SPECS = Object.freeze({
     scoreValue: 100,
     fireInterval: 2.35,
     specialInterval: 0,
+    auraRadius: 0,
   }),
   sniper: Object.freeze({
     radius: 16,
@@ -29,6 +88,7 @@ const ENEMY_SPECS = Object.freeze({
     scoreValue: 220,
     fireInterval: 3.1,
     specialInterval: 3.25,
+    auraRadius: 0,
   }),
   weaver: Object.freeze({
     radius: 19,
@@ -38,6 +98,7 @@ const ENEMY_SPECS = Object.freeze({
     scoreValue: 280,
     fireInterval: 2.0,
     specialInterval: 4.4,
+    auraRadius: 0,
   }),
   fractal: Object.freeze({
     radius: 20,
@@ -47,6 +108,7 @@ const ENEMY_SPECS = Object.freeze({
     scoreValue: 200,
     fireInterval: 1.95,
     specialInterval: 0,
+    auraRadius: 0,
   }),
   juggernaut: Object.freeze({
     radius: 27,
@@ -56,6 +118,37 @@ const ENEMY_SPECS = Object.freeze({
     scoreValue: 450,
     fireInterval: 2.1,
     specialInterval: 0,
+    auraRadius: 0,
+  }),
+  lancer: Object.freeze({
+    radius: 15,
+    baseHp: 44,
+    speed: 132,
+    color: '#ff7b39',
+    scoreValue: 240,
+    fireInterval: 2.8,
+    specialInterval: 2.7,
+    auraRadius: 0,
+  }),
+  prism: Object.freeze({
+    radius: 18,
+    baseHp: 62,
+    speed: 88,
+    color: '#6ef7ff',
+    scoreValue: 310,
+    fireInterval: 2.15,
+    specialInterval: 3.6,
+    auraRadius: 0,
+  }),
+  leech: Object.freeze({
+    radius: 17,
+    baseHp: 54,
+    speed: 92,
+    color: '#c652ff',
+    scoreValue: 270,
+    fireInterval: 2.5,
+    specialInterval: 0,
+    auraRadius: 195,
   }),
 });
 
@@ -90,42 +183,87 @@ export function createPlayer(difficultyConfig) {
     comboTimer: 0,
     maxCombo: 0,
     upgrades: {},
+    synergies: [],
+    pacts: [],
+    ascensions: {},
+    aegisShield: 0,
+    critHits: 0,
+    rerolls: 2,
+    banishes: 2,
+    banishedIds: [],
     drones: [],
+    echoFireCounter: 0,
+    lanceCounter: 0,
+    plasmaChargeTicks: 0,
+    arcCooldown: 0,
+    horizonShotCounter: 0,
+    slowedFactor: 1.0,
     dead: false,
   };
 }
 
-export function createEnemy(id, kind, x, y, waveNum = 1, difficultyConfig = DIFFICULTIES.standard) {
-  const spec = ENEMY_SPECS[kind] || ENEMY_SPECS.swarm;
+export function createEnemy(
+  id,
+  kind,
+  x,
+  y,
+  waveNum = 1,
+  difficultyConfig = DIFFICULTIES.standard,
+  eliteAffix = null
+) {
+  const resolvedKind = ENEMY_SPECS[kind] ? kind : 'swarm';
+  const spec = ENEMY_SPECS[resolvedKind];
   const cfg = difficultyConfig || DIFFICULTIES.standard;
-  const waveScale = 1 + Math.max(0, waveNum - 1) * 0.16;
-  const hp = Math.max(1, Math.round(spec.baseHp * waveScale * (cfg.enemyHpMul ?? 1.0)));
+  const w = Math.max(1, waveNum | 0);
+  const loopExtra = Math.max(0, w - 10) * 0.06;
+  const waveScale = 1 + Math.max(0, w - 1) * 0.16 + loopExtra;
+
+  const affixSpec = eliteAffix && ELITE_AFFIXES[eliteAffix] ? ELITE_AFFIXES[eliteAffix] : null;
+  const resolvedAffix = affixSpec ? affixSpec.id : null;
+
+  const hpMul = (cfg.enemyHpMul ?? 1.0) * (affixSpec ? affixSpec.hpMul : 1.0);
+  const hp = Math.max(1, Math.round(spec.baseHp * waveScale * hpMul));
+  const scoreValue = Math.round(spec.scoreValue * (affixSpec ? affixSpec.scoreMul : 1.0));
+  const speed = spec.speed * (affixSpec ? affixSpec.speedMul : 1.0);
+  const cadenceMul = affixSpec ? affixSpec.cadenceMul : 1.0;
+  const fireInterval = spec.fireInterval * cadenceMul;
+  const specialInterval = spec.specialInterval > 0 ? spec.specialInterval * cadenceMul : 0;
+  const radius = affixSpec ? Math.round(spec.radius * 1.18) : spec.radius;
 
   // Deterministic initial attack stagger derived from entity id
   const stagger = ((id * 37) % 100) * 0.01;
-  const fireTimer = spec.fireInterval * (0.45 + stagger * 0.55);
-  const specialTimer = spec.specialInterval > 0
-    ? spec.specialInterval * (0.5 + stagger * 0.5)
+  const fireTimer = fireInterval * (0.45 + stagger * 0.55);
+  const specialTimer = specialInterval > 0
+    ? specialInterval * (0.5 + stagger * 0.5)
     : 0;
 
   return {
     id,
-    kind: ENEMY_SPECS[kind] ? kind : 'swarm',
+    kind: resolvedKind,
+    eliteAffix: resolvedAffix,
+    affixColor: affixSpec ? affixSpec.color : null,
+    affixTimer: resolvedAffix === 'PHANTOM' ? 2.4 + stagger * 1.2 : 0,
     x,
     y,
     vx: 0,
     vy: 0,
-    radius: spec.radius,
+    radius,
     hp,
     maxHp: hp,
-    speed: spec.speed,
+    speed,
     color: spec.color,
-    scoreValue: spec.scoreValue,
+    scoreValue,
     angle: 0,
     fireTimer,
-    fireInterval: spec.fireInterval,
+    fireInterval,
     specialTimer,
-    specialInterval: spec.specialInterval,
+    specialInterval,
+    auraRadius: spec.auraRadius + (resolvedAffix === 'GRAV_BOUND' ? 25 : 0),
+    chargeState: 'idle',
+    chargeTicks: 0,
+    chargeDirX: 0,
+    chargeDirY: 0,
+    chargeAngle: 0,
     burstPhase: 0,
     strafeDir: id % 2 === 0 ? 1 : -1,
     splitGen: 0,
@@ -172,6 +310,15 @@ export function createBullet(
     pierce: Boolean(f.pierce),
     riftWake: Boolean(f.riftWake),
     gravityTether: f.gravityTether || 0,
+    voidAnchor: f.voidAnchor || 0,
+    prismSplit: Boolean(f.prismSplit),
+    prismSplitGen: f.prismSplitGen || 0,
+    prismSplitTicks: f.prismSplitTicks || 0,
+    prismBeam: Boolean(f.prismBeam),
+    horizonOrb: Boolean(f.horizonOrb),
+    lance: Boolean(f.lance),
+    homingShard: Boolean(f.homingShard),
+    crit: Boolean(f.crit),
     hitCooldown: 0,
     flags: { ...f },
     dead: false,
@@ -231,7 +378,8 @@ export function createLaser(
   activeTicks = 18,
   width = 10,
   damage = 1,
-  color = '#ff3864'
+  color = '#ff3864',
+  angularVel = 0
 ) {
   return {
     id,
@@ -241,6 +389,7 @@ export function createLaser(
     x2: x1 + Math.cos(angle) * length,
     y2: y1 + Math.sin(angle) * length,
     angle,
+    angularVel,
     length,
     width,
     damage,
@@ -253,6 +402,60 @@ export function createLaser(
     fadeTicks: 12,
     maxFadeTicks: 12,
     grazed: false,
+    dead: false,
+  };
+}
+
+export function createHazard(
+  id,
+  kind,
+  x,
+  y,
+  angle = 0,
+  radius = 90,
+  width = 46,
+  telegraphTicks = 60,
+  activeTicks = 120
+) {
+  const resolvedKind =
+    kind === 'solar_flare' || kind === 'phase_rift' || kind === 'temporal_drift'
+      ? kind
+      : 'solar_flare';
+  const isTelegraph = telegraphTicks > 0;
+  const color =
+    resolvedKind === 'solar_flare'
+      ? '#ff8a3d'
+      : resolvedKind === 'phase_rift'
+        ? '#2ef2b8'
+        : '#9cd8ff';
+  const length = resolvedKind === 'solar_flare' ? 1600 : 0;
+  const cosA = Math.cos(angle);
+  const sinA = Math.sin(angle);
+
+  return {
+    id,
+    kind: resolvedKind,
+    x,
+    y,
+    x1: resolvedKind === 'solar_flare' ? x - cosA * (length * 0.5) : x,
+    y1: resolvedKind === 'solar_flare' ? y - sinA * (length * 0.5) : y,
+    x2: resolvedKind === 'solar_flare' ? x + cosA * (length * 0.5) : x,
+    y2: resolvedKind === 'solar_flare' ? y + sinA * (length * 0.5) : y,
+    angle,
+    length,
+    radius,
+    width,
+    state: isTelegraph ? 'telegraph' : 'active',
+    telegraphTicks,
+    maxTelegraphTicks: telegraphTicks,
+    activeTicks,
+    maxActiveTicks: activeTicks,
+    timer: isTelegraph ? telegraphTicks : activeTicks,
+    maxTimer: isTelegraph ? telegraphTicks : activeTicks,
+    pulseTimer: 0,
+    age: 0,
+    grazed: false,
+    color,
     dead: false,
   };
 }
@@ -280,4 +483,21 @@ export function pushWellCapped(sim, well) {
   }
   sim.wells.push(well);
   return well;
+}
+
+export function pushHazardCapped(sim, hazard) {
+  if (!Array.isArray(sim.hazards)) {
+    sim.hazards = [];
+  }
+  if (sim.hazards.length >= MAX_HAZARDS) {
+    let oldestIdx = 0;
+    for (let i = 1; i < sim.hazards.length; i++) {
+      if (sim.hazards[i].age > sim.hazards[oldestIdx].age) {
+        oldestIdx = i;
+      }
+    }
+    sim.hazards[oldestIdx].dead = true;
+  }
+  sim.hazards.push(hazard);
+  return hazard;
 }

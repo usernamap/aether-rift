@@ -1,11 +1,11 @@
 /**
- * AETHER RIFT Service Worker
- * - Atomic versioned precache (aether-rift-v4) using relative ./ paths for GitHub Pages subpath compatibility
+ * AETHER RIFT v2.0 Service Worker
+ * - Atomic versioned precache (aether-rift-v5) using relative ./ paths for GitHub Pages subpath compatibility
  * - Coherent version-locked cache-first graph for HTML navigations & core static assets (zero mixed-version skew)
  * - Clean versioned activation so live tabs keep a consistent asset graph until reload
  */
 
-const CACHE_NAME = 'aether-rift-v4';
+const CACHE_NAME = 'aether-rift-v5';
 
 const CORE_ASSETS = [
   './',
@@ -19,10 +19,13 @@ const CORE_ASSETS = [
   './src/engine/spatialHash.js',
   './src/engine/physics.js',
   './src/engine/entities.js',
+  './src/engine/biomes.js',
+  './src/engine/narrative.js',
   './src/engine/upgrades.js',
   './src/engine/waves.js',
   './src/engine/boss.js',
   './src/engine/simulation.js',
+  './src/engine/aiPilot.js',
   './src/engine/replay.js',
   './src/engine/dailySeed.js',
   './src/engine/storage.js',
@@ -102,6 +105,7 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
   if (url.origin !== self.location.origin) return;
   if (url.pathname.endsWith('/sw.js')) return;
 

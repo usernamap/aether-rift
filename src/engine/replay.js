@@ -1,12 +1,18 @@
-import { REPLAY_VERSION, TICK_RATE } from './constants.js';
+import {
+  REPLAY_VERSION,
+  REPLAY_VERSION_V1,
+  TICK_RATE,
+  DRAFT_ACTION_KINDS,
+} from './constants.js';
 import { computeStateHash } from './prng.js';
 
-const REPLAY_PREFIX = 'AR1.';
+const REPLAY_PREFIX_V1 = 'AR1.';
+const REPLAY_PREFIX_V2 = 'AR2.';
 export const MAX_REPLAY_CODE_CHARS = 600 * 1024;
 const MAX_REPLAY_FRAMES = 60 * 60 * 60; // 216,000 ticks (1 hour at 60 Hz)
-const MAX_UPGRADE_CHOICES = 4096;
-const MAX_UPGRADE_CHOICE_INDEX = 15;
-const MIN_BINARY_BYTES = 14; // header(7) + upgradeCount(1) + totalFrames(1) + runCount(1) + checksum(4)
+const MAX_DRAFT_ACTIONS = 4096;
+const MAX_DRAFT_ACTION_INDEX = 15;
+const MIN_BINARY_BYTES = 14; // header(7) + actionCount(1) + totalFrames(1) + runCount(1) + checksum(4)
 
 const DIFFICULTY_TO_BYTE = Object.freeze({
   standard: 0,
@@ -22,6 +28,19 @@ const MODE_TO_BYTE = Object.freeze({
 });
 const BYTE_TO_MODE = Object.freeze(['arcade', 'daily', 'custom', 'endless']);
 
+const KIND_STRING_TO_INT = Object.freeze({
+  pick: DRAFT_ACTION_KINDS.PICK,
+  PICK: DRAFT_ACTION_KINDS.PICK,
+  reroll: DRAFT_ACTION_KINDS.REROLL,
+  REROLL: DRAFT_ACTION_KINDS.REROLL,
+  banish: DRAFT_ACTION_KINDS.BANISH,
+  BANISH: DRAFT_ACTION_KINDS.BANISH,
+  anomaly: DRAFT_ACTION_KINDS.ANOMALY,
+  ANOMALY: DRAFT_ACTION_KINDS.ANOMALY,
+});
+
+const KIND_INT_TO_LABEL = Object.freeze(['PICK', 'REROLL', 'BANISH', 'ANOMALY']);
+
 const B64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const B64URL_DECODE = new Uint8Array(128);
 B64URL_DECODE.fill(255);
@@ -33,7 +52,7 @@ const DEFAULT_AIM_BYTE = 128; // dequantizes cleanly to 0 rad
 
 /**
  * Quantizes an angle in radians to an integer byte in [0, 255].
- * Exact parity with SA-2 simulation input quantization.
+ * Exact parity with simulation input quantization.
  * @param {number} rad
  * @returns {number}
  */
@@ -46,12 +65,13 @@ export function quantizeAngleToByte(rad) {
 
 /**
  * Converts a quantized aim byte in [0, 255] back to radians in [-Math.PI, Math.PI).
- * Exact parity with SA-2 simulation input dequantization.
+ * Exact parity with simulation input dequantization.
  * @param {number} b
  * @returns {number}
  */
 export function dequantizeByteToAngle(b) {
-  const byte = typeof b === 'number' && Number.isFinite(b) ? (((Math.trunc(b) % 256) + 256) % 256) : 0;
+  const byte =
+    typeof b === 'number' && Number.isFinite(b) ? (((Math.trunc(b) % 256) + 256) % 256) : 0;
   return (byte / 256) * Math.PI * 2 - Math.PI;
 }
 
@@ -246,7 +266,70 @@ function readVarUint(bytes, cursor, end) {
   }
 }
 
-function normalizeUpgradeEntry(entry) {
+function normalizeDraftActionKind(rawKind) {
+  if (typeof rawKind === 'number' && Number.isInteger(rawKind) && rawKind >= 0 && rawKind <= 3) {
+    return rawKind;
+  }
+  if (typeof rawKind === 'string') {
+    const mapped = KIND_STRING_TO_INT[rawKind] ?? KIND_STRING_TO_INT[rawKind.toLowerCase()];
+    if (mapped !== undefined) {
+      return mapped;
+    }
+  }
+  throw new Error(`Invalid draft action kind in replay payload: ${String(rawKind)}`);
+}
+
+function normalizeDraftActionEntry(entry) {
+  let tick;
+  let kind;
+  let index;
+
+  if (Array.isArray(entry)) {
+    if (entry.length === 2) {
+      tick = entry[0];
+      kind = DRAFT_ACTION_KINDS.PICK;
+      index = entry[1];
+    } else if (entry.length >= 3) {
+      tick = entry[0];
+      kind = normalizeDraftActionKind(entry[1]);
+      index = entry[2];
+    } else {
+      throw new Error('Invalid draft action tuple in replay payload');
+    }
+  } else if (entry && typeof entry === 'object') {
+    tick = entry.tick;
+    kind = entry.kind === undefined ? DRAFT_ACTION_KINDS.PICK : normalizeDraftActionKind(entry.kind);
+    if (entry.index !== undefined) {
+      index = entry.index;
+    } else if (entry.choiceIndex !== undefined) {
+      index = entry.choiceIndex;
+    } else if (kind === DRAFT_ACTION_KINDS.REROLL) {
+      index = 0;
+    } else {
+      index = undefined;
+    }
+  } else {
+    throw new Error('Invalid draft action entry in replay payload');
+  }
+
+  if (!Number.isInteger(tick) || tick < 0 || tick > MAX_REPLAY_FRAMES) {
+    throw new Error(`Invalid draft action tick in replay payload: ${String(tick)}`);
+  }
+  if (kind === DRAFT_ACTION_KINDS.REROLL && (index === undefined || index === null)) {
+    index = 0;
+  }
+  if (!Number.isInteger(index) || index < 0 || index > MAX_DRAFT_ACTION_INDEX) {
+    throw new Error(`Invalid draft action index in replay payload: ${String(index)}`);
+  }
+
+  return {
+    tick: tick >>> 0,
+    kind: kind & 0x03,
+    index: index & 0x0f,
+  };
+}
+
+function normalizeUpgradeEntryToDraftAction(entry) {
   let tick;
   let choiceIndex;
   if (Array.isArray(entry) && entry.length >= 2) {
@@ -262,10 +345,93 @@ function normalizeUpgradeEntry(entry) {
   if (!Number.isInteger(tick) || tick < 0 || tick > MAX_REPLAY_FRAMES) {
     throw new Error(`Invalid upgrade tick in replay payload: ${String(tick)}`);
   }
-  if (!Number.isInteger(choiceIndex) || choiceIndex < 0 || choiceIndex > MAX_UPGRADE_CHOICE_INDEX) {
+  if (!Number.isInteger(choiceIndex) || choiceIndex < 0 || choiceIndex > MAX_DRAFT_ACTION_INDEX) {
     throw new Error(`Invalid upgrade choiceIndex in replay payload: ${String(choiceIndex)}`);
   }
-  return [tick >>> 0, choiceIndex & 0x0f];
+  return {
+    tick: tick >>> 0,
+    kind: DRAFT_ACTION_KINDS.PICK,
+    index: choiceIndex & 0x0f,
+  };
+}
+
+function extractUpgradeChoicesFromDraftActions(draftActions) {
+  const out = [];
+  for (let i = 0; i < draftActions.length; i += 1) {
+    const a = draftActions[i];
+    if (a.kind === DRAFT_ACTION_KINDS.PICK) {
+      out.push([a.tick, a.index]);
+    }
+  }
+  return out;
+}
+
+function picksMatchUpgradeList(draftActions, upgradeActions) {
+  let pickCount = 0;
+  for (let i = 0; i < draftActions.length; i += 1) {
+    const a = draftActions[i];
+    if (a.kind !== DRAFT_ACTION_KINDS.PICK) continue;
+    if (pickCount >= upgradeActions.length) return false;
+    const u = upgradeActions[pickCount];
+    if (a.tick !== u.tick || a.index !== u.index) return false;
+    pickCount += 1;
+  }
+  return pickCount === upgradeActions.length;
+}
+
+function extractPayloadDraftActions(payload) {
+  const upgradeDesc = Object.getOwnPropertyDescriptor(payload, 'upgradeChoices');
+  const hasExplicitUpgradeData = Boolean(
+    upgradeDesc && Object.prototype.hasOwnProperty.call(upgradeDesc, 'value') && upgradeDesc.value !== undefined
+  );
+  const hasDraftActions = payload.draftActions !== undefined;
+
+  let normalizedUpgrades = null;
+  if (hasExplicitUpgradeData) {
+    if (!Array.isArray(payload.upgradeChoices)) {
+      throw new Error('Replay upgradeChoices must be an array');
+    }
+    if (payload.upgradeChoices.length > MAX_DRAFT_ACTIONS) {
+      throw new Error(`Replay exceeds maximum upgrade choices (${MAX_DRAFT_ACTIONS})`);
+    }
+    normalizedUpgrades = payload.upgradeChoices.map(normalizeUpgradeEntryToDraftAction);
+  }
+
+  let normalizedDraft = null;
+  if (hasDraftActions) {
+    if (!Array.isArray(payload.draftActions)) {
+      throw new Error('Replay draftActions must be an array');
+    }
+    if (payload.draftActions.length > MAX_DRAFT_ACTIONS) {
+      throw new Error(`Replay exceeds maximum draft actions (${MAX_DRAFT_ACTIONS})`);
+    }
+    normalizedDraft = payload.draftActions.map(normalizeDraftActionEntry);
+  }
+
+  if (normalizedUpgrades !== null && normalizedDraft !== null) {
+    // Honor explicit caller overrides like `{ ...recorder.exportPayload(), upgradeChoices: [...] }`
+    return picksMatchUpgradeList(normalizedDraft, normalizedUpgrades)
+      ? normalizedDraft
+      : normalizedUpgrades;
+  }
+  if (normalizedDraft !== null) {
+    return normalizedDraft;
+  }
+  if (normalizedUpgrades !== null) {
+    return normalizedUpgrades;
+  }
+  return [];
+}
+
+function attachUpgradeChoicesGetter(obj, draftActions) {
+  Object.defineProperty(obj, 'upgradeChoices', {
+    enumerable: false,
+    configurable: true,
+    get() {
+      return extractUpgradeChoicesFromDraftActions(draftActions);
+    },
+  });
+  return obj;
 }
 
 function normalizeFramesInput(frames) {
@@ -293,11 +459,13 @@ function normalizeFramesInput(frames) {
 }
 
 /**
- * Encodes a replay payload into a compact, integrity-checked `AR1.<base64url>` string.
+ * Encodes a replay payload into a compact, integrity-checked `AR2.<base64url>` string
+ * (or `AR1.<base64url>` when `payload.version === 1` is explicitly requested).
  *
- * Binary layout (big-endian fixed fields, unsigned LEB128 varints):
- * - Header: `version` (u8), `seed` (u32 BE), `difficulty` (u8), `mode` (u8)
- * - Upgrades: `upgradeCount` (varuint), repeated `[tick (varuint), choiceIndex (u8)]`
+ * AR2 binary layout (big-endian fixed fields, unsigned LEB128 varints):
+ * - Header: `version` (u8 = 2), `seed` (u32 BE), `difficulty` (u8), `mode` (u8)
+ * - Draft Actions: `actionCount` (varuint), repeated `[tick (varuint), packed ((kind << 4) | index) (u8)]`
+ *   where `kind` is `0=PICK, 1=REROLL, 2=BANISH, 3=ANOMALY`, `index` is `0..15`, bits 7..6 = 0.
  * - RLE Frames: `totalFrames` (varuint), `runCount` (varuint), repeated:
  *   - Single frame: `hi` (bit7=0, bits6..0=buttons), `lo` (aimByte)
  *   - Multi-frame run (>=2): `hi` (bit7=1, bits6..0=buttons), `lo` (aimByte), `varuint(runLen - 2)`
@@ -309,6 +477,7 @@ function normalizeFramesInput(frames) {
  *   difficulty?: string,
  *   mode?: string,
  *   frames: Array<number | { buttons?: number, aimByte?: number, aimAngle?: number }> | Uint16Array,
+ *   draftActions?: Array<{ tick: number, kind?: number | string, index?: number } | [number, number] | [number, number | string, number]>,
  *   upgradeChoices?: Array<[number, number] | { tick: number, choiceIndex?: number, index?: number }>
  * }} payload
  * @returns {string}
@@ -319,7 +488,7 @@ export function encodeReplay(payload) {
   }
 
   const version = payload.version === undefined ? REPLAY_VERSION : payload.version;
-  if (version !== REPLAY_VERSION) {
+  if (version !== REPLAY_VERSION && version !== REPLAY_VERSION_V1) {
     throw new Error(`Unsupported replay version: ${String(version)}`);
   }
 
@@ -340,14 +509,17 @@ export function encodeReplay(payload) {
     throw new Error(`Unsupported replay mode: ${String(mode)}`);
   }
 
-  const rawUpgrades = payload.upgradeChoices === undefined ? [] : payload.upgradeChoices;
-  if (!Array.isArray(rawUpgrades)) {
-    throw new Error('Replay upgradeChoices must be an array');
+  const draftActions = extractPayloadDraftActions(payload);
+  if (version === REPLAY_VERSION_V1) {
+    for (let i = 0; i < draftActions.length; i += 1) {
+      if (draftActions[i].kind !== DRAFT_ACTION_KINDS.PICK) {
+        throw new Error(
+          `AR1. v1 replay format only supports PICK upgrade actions (found ${KIND_INT_TO_LABEL[draftActions[i].kind]})`
+        );
+      }
+    }
   }
-  if (rawUpgrades.length > MAX_UPGRADE_CHOICES) {
-    throw new Error(`Replay exceeds maximum upgrade choices (${MAX_UPGRADE_CHOICES})`);
-  }
-  const upgrades = rawUpgrades.map(normalizeUpgradeEntry);
+
   const frames = normalizeFramesInput(payload.frames);
 
   // Build RLE runs of consecutive identical 15-bit packed input words
@@ -369,11 +541,19 @@ export function encodeReplay(payload) {
   bytes.push(difficultyByte & 0xff);
   bytes.push(modeByte & 0xff);
 
-  // Upgrade choices
-  writeVarUint(bytes, upgrades.length);
-  for (let i = 0; i < upgrades.length; i += 1) {
-    writeVarUint(bytes, upgrades[i][0]);
-    bytes.push(upgrades[i][1] & 0xff);
+  // Draft actions (AR2) or upgrade choices (AR1)
+  writeVarUint(bytes, draftActions.length);
+  if (version === REPLAY_VERSION_V1) {
+    for (let i = 0; i < draftActions.length; i += 1) {
+      writeVarUint(bytes, draftActions[i].tick);
+      bytes.push(draftActions[i].index & 0x0f);
+    }
+  } else {
+    for (let i = 0; i < draftActions.length; i += 1) {
+      const a = draftActions[i];
+      writeVarUint(bytes, a.tick);
+      bytes.push(((a.kind & 0x03) << 4) | (a.index & 0x0f));
+    }
   }
 
   // RLE frames
@@ -404,7 +584,8 @@ export function encodeReplay(payload) {
   full[payloadLen + 2] = (checksum >>> 8) & 0xff;
   full[payloadLen + 3] = checksum & 0xff;
 
-  const encoded = REPLAY_PREFIX + encodeBase64Url(full);
+  const prefix = version === REPLAY_VERSION_V1 ? REPLAY_PREFIX_V1 : REPLAY_PREFIX_V2;
+  const encoded = prefix + encodeBase64Url(full);
   if (encoded.length > MAX_REPLAY_CODE_CHARS) {
     throw new Error(`Encoded replay exceeds maximum allowed length (${MAX_REPLAY_CODE_CHARS})`);
   }
@@ -412,7 +593,7 @@ export function encodeReplay(payload) {
 }
 
 /**
- * Decodes and strictly validates an `AR1.<base64url>` replay string.
+ * Decodes and strictly validates both `AR2.<base64url>` (v2) and `AR1.<base64url>` (v1) replay strings.
  * Throws a descriptive Error on any malformed, truncated, out-of-bounds, or tampered input.
  * @param {string} code
  * @returns {{
@@ -421,7 +602,8 @@ export function encodeReplay(payload) {
  *   difficulty: string,
  *   mode: string,
  *   frames: number[],
- *   upgradeChoices: Array<[number, number]>
+ *   draftActions: Array<{ tick: number, kind: number, index: number }>,
+ *   readonly upgradeChoices: Array<[number, number]>
  * }}
  */
 export function decodeReplay(code) {
@@ -435,11 +617,21 @@ export function decodeReplay(code) {
   if (trimmed.length > MAX_REPLAY_CODE_CHARS) {
     throw new Error(`Replay code exceeds maximum allowed length (${MAX_REPLAY_CODE_CHARS})`);
   }
-  if (!trimmed.startsWith(REPLAY_PREFIX)) {
-    throw new Error(`Invalid replay prefix: expected "${REPLAY_PREFIX}"`);
+
+  let expectedVersion;
+  let body;
+  if (trimmed.startsWith(REPLAY_PREFIX_V2)) {
+    expectedVersion = REPLAY_VERSION;
+    body = trimmed.slice(REPLAY_PREFIX_V2.length);
+  } else if (trimmed.startsWith(REPLAY_PREFIX_V1)) {
+    expectedVersion = REPLAY_VERSION_V1;
+    body = trimmed.slice(REPLAY_PREFIX_V1.length);
+  } else {
+    throw new Error(
+      `Invalid replay prefix: expected "${REPLAY_PREFIX_V2}" or "${REPLAY_PREFIX_V1}"`
+    );
   }
 
-  const body = trimmed.slice(REPLAY_PREFIX.length);
   const bytes = decodeBase64Url(body);
   if (bytes.length < MIN_BINARY_BYTES) {
     throw new Error('Replay payload is truncated');
@@ -460,8 +652,10 @@ export function decodeReplay(code) {
   const cursor = { offset: 0 };
 
   const version = bytes[cursor.offset++];
-  if (version !== REPLAY_VERSION) {
-    throw new Error(`Unsupported replay version: ${version}`);
+  if (version !== expectedVersion) {
+    throw new Error(
+      `Replay version mismatch: prefix expects v${expectedVersion}, payload has v${version}`
+    );
   }
 
   const seed =
@@ -484,24 +678,47 @@ export function decodeReplay(code) {
   }
   const mode = BYTE_TO_MODE[modeByte];
 
-  const upgradeCount = readVarUint(bytes, cursor, payloadEnd);
-  if (upgradeCount > MAX_UPGRADE_CHOICES) {
-    throw new Error(`Replay upgrade choice count out of bounds: ${upgradeCount}`);
+  const actionCount = readVarUint(bytes, cursor, payloadEnd);
+  if (actionCount > MAX_DRAFT_ACTIONS) {
+    throw new Error(`Replay draft action count out of bounds: ${actionCount}`);
   }
-  const upgradeChoices = new Array(upgradeCount);
-  for (let i = 0; i < upgradeCount; i += 1) {
-    const tick = readVarUint(bytes, cursor, payloadEnd);
-    if (tick > MAX_REPLAY_FRAMES) {
-      throw new Error(`Replay upgrade tick out of bounds: ${tick}`);
+  const draftActions = new Array(actionCount);
+  if (version === REPLAY_VERSION_V1) {
+    for (let i = 0; i < actionCount; i += 1) {
+      const tick = readVarUint(bytes, cursor, payloadEnd);
+      if (tick > MAX_REPLAY_FRAMES) {
+        throw new Error(`Replay upgrade tick out of bounds: ${tick}`);
+      }
+      if (cursor.offset >= payloadEnd) {
+        throw new Error('Unexpected end of replay payload while reading upgrade choiceIndex');
+      }
+      const choiceIndex = bytes[cursor.offset++];
+      if (choiceIndex > MAX_DRAFT_ACTION_INDEX) {
+        throw new Error(`Replay upgrade choiceIndex out of bounds: ${choiceIndex}`);
+      }
+      draftActions[i] = {
+        tick,
+        kind: DRAFT_ACTION_KINDS.PICK,
+        index: choiceIndex,
+      };
     }
-    if (cursor.offset >= payloadEnd) {
-      throw new Error('Unexpected end of replay payload while reading upgrade choiceIndex');
+  } else {
+    for (let i = 0; i < actionCount; i += 1) {
+      const tick = readVarUint(bytes, cursor, payloadEnd);
+      if (tick > MAX_REPLAY_FRAMES) {
+        throw new Error(`Replay draft action tick out of bounds: ${tick}`);
+      }
+      if (cursor.offset >= payloadEnd) {
+        throw new Error('Unexpected end of replay payload while reading draft action byte');
+      }
+      const packed = bytes[cursor.offset++];
+      if ((packed & 0xc0) !== 0) {
+        throw new Error(`Invalid reserved bits in replay draft action byte: ${packed}`);
+      }
+      const kind = (packed >>> 4) & 0x03;
+      const index = packed & 0x0f;
+      draftActions[i] = { tick, kind, index };
     }
-    const choiceIndex = bytes[cursor.offset++];
-    if (choiceIndex > MAX_UPGRADE_CHOICE_INDEX) {
-      throw new Error(`Replay upgrade choiceIndex out of bounds: ${choiceIndex}`);
-    }
-    upgradeChoices[i] = [tick, choiceIndex];
   }
 
   const totalFrames = readVarUint(bytes, cursor, payloadEnd);
@@ -539,27 +756,32 @@ export function decodeReplay(code) {
     throw new Error('Unexpected trailing bytes in replay payload');
   }
 
-  return {
+  const result = {
     version,
     seed,
     difficulty,
     mode,
     frames,
-    upgradeChoices,
+    draftActions,
   };
+  return attachUpgradeChoicesGetter(result, draftActions);
 }
 
 /**
- * Records per-tick packed inputs and upgrade selections during live play.
+ * Records per-tick packed inputs and draft/upgrade/anomaly actions during live play.
  */
 export class ReplayRecorder {
-  constructor({ seed = 1337, difficulty = 'standard', mode = 'arcade' } = {}) {
-    this.version = REPLAY_VERSION;
+  constructor({ seed = 1337, difficulty = 'standard', mode = 'arcade', version = REPLAY_VERSION } = {}) {
+    this.version = version === REPLAY_VERSION_V1 ? REPLAY_VERSION_V1 : REPLAY_VERSION;
     this.seed = Number.isFinite(seed) ? Math.trunc(seed) >>> 0 : 1337;
     this.difficulty = DIFFICULTY_TO_BYTE[difficulty] !== undefined ? difficulty : 'standard';
     this.mode = MODE_TO_BYTE[mode] !== undefined ? mode : 'arcade';
     this.frames = [];
-    this.upgradeChoices = [];
+    this.draftActions = [];
+  }
+
+  get upgradeChoices() {
+    return extractUpgradeChoicesFromDraftActions(this.draftActions);
   }
 
   recordTick(input) {
@@ -571,24 +793,37 @@ export class ReplayRecorder {
     return word;
   }
 
-  recordUpgrade(tick, choiceIndex) {
+  recordDraftAction(tick, kind, index = 0) {
     const t = Number.isFinite(tick) ? Math.max(0, Math.trunc(tick)) >>> 0 : 0;
-    const idx =
-      Number.isFinite(choiceIndex)
-        ? Math.max(0, Math.min(MAX_UPGRADE_CHOICE_INDEX, Math.trunc(choiceIndex)))
-        : 0;
-    this.upgradeChoices.push([t, idx]);
+    const k = normalizeDraftActionKind(kind);
+    const rawIdx = k === DRAFT_ACTION_KINDS.REROLL && (index === undefined || index === null) ? 0 : index;
+    const idx = Number.isFinite(rawIdx)
+      ? Math.max(0, Math.min(MAX_DRAFT_ACTION_INDEX, Math.trunc(rawIdx)))
+      : 0;
+    const entry = { tick: t, kind: k, index: idx };
+    this.draftActions.push(entry);
+    return entry;
+  }
+
+  recordUpgrade(tick, choiceIndex) {
+    return this.recordDraftAction(tick, DRAFT_ACTION_KINDS.PICK, choiceIndex);
   }
 
   exportPayload() {
-    return {
+    const draftActions = this.draftActions.map((a) => ({
+      tick: a.tick,
+      kind: a.kind,
+      index: a.index,
+    }));
+    const payload = {
       version: this.version,
       seed: this.seed,
       difficulty: this.difficulty,
       mode: this.mode,
       frames: this.frames.slice(),
-      upgradeChoices: this.upgradeChoices.map(([tick, choiceIndex]) => [tick, choiceIndex]),
+      draftActions,
     };
+    return attachUpgradeChoicesGetter(payload, draftActions);
   }
 
   toCode() {
@@ -601,7 +836,7 @@ export class ReplayRecorder {
 }
 
 /**
- * Plays back a decoded replay deterministically tick by tick.
+ * Plays back a decoded `AR2.` or `AR1.` replay deterministically tick by tick.
  */
 export class ReplayPlayer {
   constructor(decoded) {
@@ -614,14 +849,23 @@ export class ReplayPlayer {
     this.difficulty = source.difficulty || 'standard';
     this.mode = source.mode || 'arcade';
     this.frames = normalizeFramesInput(source.frames);
-    this.upgradeChoices = Array.isArray(source.upgradeChoices)
-      ? source.upgradeChoices.map(normalizeUpgradeEntry)
-      : [];
+    this.draftActions = extractPayloadDraftActions(source);
+    this.upgradeChoices = extractUpgradeChoicesFromDraftActions(this.draftActions);
+
+    this._actionsByTick = new Map();
     this._upgradesByTick = new Map();
-    for (let i = 0; i < this.upgradeChoices.length; i += 1) {
-      const [tick, choiceIndex] = this.upgradeChoices[i];
-      if (!this._upgradesByTick.has(tick)) {
-        this._upgradesByTick.set(tick, choiceIndex);
+    this._consumedByTick = new Map();
+
+    for (let i = 0; i < this.draftActions.length; i += 1) {
+      const action = this.draftActions[i];
+      let list = this._actionsByTick.get(action.tick);
+      if (!list) {
+        list = [];
+        this._actionsByTick.set(action.tick, list);
+      }
+      list.push(action);
+      if (action.kind === DRAFT_ACTION_KINDS.PICK && !this._upgradesByTick.has(action.tick)) {
+        this._upgradesByTick.set(action.tick, action.index);
       }
     }
   }
@@ -640,6 +884,34 @@ export class ReplayPlayer {
     return this._upgradesByTick.has(tick) ? this._upgradesByTick.get(tick) : null;
   }
 
+  getDraftActionsForTick(tick) {
+    if (!Number.isInteger(tick) || tick < 0) {
+      return [];
+    }
+    const list = this._actionsByTick.get(tick);
+    return list ? list.map((a) => ({ tick: a.tick, kind: a.kind, index: a.index })) : [];
+  }
+
+  consumeDraftActionForTick(tick) {
+    if (!Number.isInteger(tick) || tick < 0) {
+      return null;
+    }
+    const list = this._actionsByTick.get(tick);
+    if (!list || list.length === 0) {
+      return null;
+    }
+    const cursor = this._consumedByTick.get(tick) || 0;
+    if (cursor >= list.length) {
+      return null;
+    }
+    this._consumedByTick.set(tick, cursor + 1);
+    return list[cursor];
+  }
+
+  resetCursor() {
+    this._consumedByTick.clear();
+  }
+
   isFinished(tick) {
     if (!Number.isInteger(tick) || tick < 0) {
       return false;
@@ -652,34 +924,158 @@ export class ReplayPlayer {
   }
 }
 
+function isInteractiveDraftStatus(status) {
+  return status === 'upgrade_draft' || status === 'anomaly_event';
+}
+
+function applyRecordedDraftAction(sim, action, engine, eventsOut) {
+  const { chooseUpgrade, rerollUpgradeDraft, banishUpgradeChoice, chooseAnomaly } = engine;
+  const kindLabel = KIND_INT_TO_LABEL[action.kind] || String(action.kind);
+
+  if (sim.status === 'anomaly_event') {
+    if (action.kind !== DRAFT_ACTION_KINDS.ANOMALY) {
+      return {
+        ok: false,
+        error: `Expected ANOMALY action while in anomaly_event at tick ${sim.tick}, got ${kindLabel}`,
+      };
+    }
+    if (typeof chooseAnomaly !== 'function') {
+      return {
+        ok: false,
+        error: `Engine missing chooseAnomaly required for ANOMALY action at tick ${sim.tick}`,
+      };
+    }
+    const applied = chooseAnomaly(sim, action.index, eventsOut);
+    if (!applied) {
+      return {
+        ok: false,
+        error: `chooseAnomaly rejected choice ${action.index} at tick ${sim.tick}`,
+      };
+    }
+    return { ok: true, error: null };
+  }
+
+  if (sim.status === 'upgrade_draft') {
+    if (action.kind === DRAFT_ACTION_KINDS.PICK) {
+      const applied = chooseUpgrade(sim, action.index, eventsOut);
+      if (!applied) {
+        return {
+          ok: false,
+          error: `chooseUpgrade rejected choice ${action.index} at tick ${sim.tick}`,
+        };
+      }
+      return { ok: true, error: null };
+    }
+    if (action.kind === DRAFT_ACTION_KINDS.REROLL) {
+      if (typeof rerollUpgradeDraft !== 'function') {
+        return {
+          ok: false,
+          error: `Engine missing rerollUpgradeDraft required for REROLL action at tick ${sim.tick}`,
+        };
+      }
+      const applied = rerollUpgradeDraft(sim, eventsOut);
+      if (!applied) {
+        return {
+          ok: false,
+          error: `rerollUpgradeDraft rejected at tick ${sim.tick}`,
+        };
+      }
+      return { ok: true, error: null };
+    }
+    if (action.kind === DRAFT_ACTION_KINDS.BANISH) {
+      if (typeof banishUpgradeChoice !== 'function') {
+        return {
+          ok: false,
+          error: `Engine missing banishUpgradeChoice required for BANISH action at tick ${sim.tick}`,
+        };
+      }
+      const applied = banishUpgradeChoice(sim, action.index, eventsOut);
+      if (!applied) {
+        return {
+          ok: false,
+          error: `banishUpgradeChoice rejected choice ${action.index} at tick ${sim.tick}`,
+        };
+      }
+      return { ok: true, error: null };
+    }
+    return {
+      ok: false,
+      error: `Unexpected ${kindLabel} action while in upgrade_draft at tick ${sim.tick}`,
+    };
+  }
+
+  return {
+    ok: false,
+    error: `Cannot apply ${kindLabel} action at tick ${sim.tick} during status "${String(sim.status)}"`,
+  };
+}
+
+function drainDraftActionsAtCurrentTick(sim, consumeAction, engine, eventsOut) {
+  let guard = 0;
+  while (isInteractiveDraftStatus(sim.status)) {
+    const action = consumeAction(sim.tick);
+    if (action === null || action === undefined) {
+      return { ok: true, error: null };
+    }
+    const res = applyRecordedDraftAction(sim, action, engine, eventsOut);
+    if (!res.ok) {
+      return res;
+    }
+    guard += 1;
+    if (guard > MAX_DRAFT_ACTIONS) {
+      return {
+        ok: false,
+        error: `Exceeded maximum draft actions on tick ${sim.tick}`,
+      };
+    }
+  }
+  return { ok: true, error: null };
+}
+
 /**
  * Advances a replay-driven simulation by one strict deterministic tick.
  * Shared verifier/player rules:
- * - Only applies an upgrade choice when `sim.status === 'upgrade_draft'` and an exact
- *   recorded choice exists for `sim.tick` (no frame-index fallback).
- * - Requires `chooseUpgrade(sim, choiceIndex, eventsOut)` to return truthy.
+ * - Applies exact recorded draft actions (`PICK`, `REROLL`, `BANISH`, `ANOMALY`) at `sim.tick`,
+ *   supporting multiple sequential actions on the same draft tick (e.g. ANOMALY -> REROLL -> PICK).
+ * - Requires every invoked engine handler to return truthy.
  * - Requires each stepped frame while `sim.status === 'playing'` to advance `sim.tick` by 1.
- * - Rejects trailing frames after `sim.status === 'game_over'` or stuck `upgrade_draft`.
+ * - Rejects trailing frames after `sim.status === 'game_over'` or stuck draft/anomaly states.
  *
  * @param {any} sim
  * @param {ReplayPlayer} player
  * @param {{
  *   stepSimulation: (sim: any, input: { buttons: number, aimByte: number, aimAngle: number }, eventsOut?: any[]) => any,
- *   chooseUpgrade: (sim: any, choiceIndex: number, eventsOut?: any[]) => boolean
+ *   chooseUpgrade: (sim: any, choiceIndex: number, eventsOut?: any[]) => boolean,
+ *   rerollUpgradeDraft?: (sim: any, eventsOut?: any[]) => boolean,
+ *   banishUpgradeChoice?: (sim: any, choiceIndex: number, eventsOut?: any[]) => boolean,
+ *   chooseAnomaly?: (sim: any, choiceIndex: number, eventsOut?: any[]) => boolean
  * }} engine
  * @param {{
  *   eventsOut?: any[],
+ *   consumeDraftAction?: (tick: number) => { tick: number, kind: number, index: number } | null,
  *   consumeUpgrade?: (tick: number) => number | null
  * }} [options]
  * @returns {{ ok: boolean, stepped: boolean, finished: boolean, error: string | null }}
  */
 export function stepReplayTick(sim, player, engine, options = {}) {
-  const { stepSimulation, chooseUpgrade } = engine;
+  const { stepSimulation } = engine;
   const eventsOut = Array.isArray(options.eventsOut) ? options.eventsOut : [];
-  const lookupUpgrade =
-    typeof options.consumeUpgrade === 'function'
-      ? options.consumeUpgrade
-      : (tick) => player.getUpgradeForTick(tick);
+
+  let consumeAction;
+  if (typeof options.consumeDraftAction === 'function') {
+    consumeAction = options.consumeDraftAction;
+  } else if (typeof options.consumeUpgrade === 'function') {
+    consumeAction = (tick) => {
+      const idx = options.consumeUpgrade(tick);
+      return idx === null || idx === undefined
+        ? null
+        : { tick, kind: DRAFT_ACTION_KINDS.PICK, index: idx };
+    };
+  } else {
+    consumeAction = (tick) => player.consumeDraftActionForTick(tick);
+  }
+
+  eventsOut.length = 0;
 
   if (sim.status === 'game_over') {
     if (!player.isFinished(sim.tick)) {
@@ -693,28 +1089,14 @@ export function stepReplayTick(sim, player, engine, options = {}) {
     return { ok: true, stepped: false, finished: true, error: null };
   }
 
-  if (sim.status === 'upgrade_draft') {
-    const choiceIndex = lookupUpgrade(sim.tick);
-    if (choiceIndex === null) {
-      if (!player.isFinished(sim.tick)) {
-        return {
-          ok: false,
-          stepped: false,
-          finished: true,
-          error: `Stuck in upgrade_draft at tick ${sim.tick} with trailing frame(s) and no matching upgrade choice`,
-        };
-      }
-      return { ok: true, stepped: false, finished: true, error: null };
-    }
-
-    eventsOut.length = 0;
-    const applied = chooseUpgrade(sim, choiceIndex, eventsOut);
-    if (!applied) {
+  if (isInteractiveDraftStatus(sim.status)) {
+    const preDrain = drainDraftActionsAtCurrentTick(sim, consumeAction, engine, eventsOut);
+    if (!preDrain.ok) {
       return {
         ok: false,
         stepped: false,
         finished: true,
-        error: `chooseUpgrade rejected choice ${choiceIndex} at tick ${sim.tick}`,
+        error: preDrain.error,
       };
     }
 
@@ -730,12 +1112,24 @@ export function stepReplayTick(sim, player, engine, options = {}) {
       return { ok: true, stepped: false, finished: true, error: null };
     }
 
+    if (isInteractiveDraftStatus(sim.status)) {
+      if (!player.isFinished(sim.tick)) {
+        return {
+          ok: false,
+          stepped: false,
+          finished: true,
+          error: `Stuck in ${sim.status} at tick ${sim.tick} with trailing frame(s) and no matching draft action`,
+        };
+      }
+      return { ok: true, stepped: false, finished: true, error: null };
+    }
+
     if (sim.status !== 'playing') {
       return {
         ok: false,
         stepped: false,
         finished: true,
-        error: `Simulation remained in status "${String(sim.status)}" after chooseUpgrade at tick ${sim.tick}`,
+        error: `Simulation remained in status "${String(sim.status)}" after draft actions at tick ${sim.tick}`,
       };
     }
   }
@@ -764,7 +1158,6 @@ export function stepReplayTick(sim, player, engine, options = {}) {
     };
   }
 
-  eventsOut.length = 0;
   stepSimulation(sim, input, eventsOut);
 
   if (sim.tick !== tickBefore + 1) {
@@ -776,19 +1169,15 @@ export function stepReplayTick(sim, player, engine, options = {}) {
     };
   }
 
-  if (sim.status === 'upgrade_draft') {
-    const postChoice = lookupUpgrade(sim.tick);
-    if (postChoice !== null) {
-      eventsOut.length = 0;
-      const postApplied = chooseUpgrade(sim, postChoice, eventsOut);
-      if (!postApplied) {
-        return {
-          ok: false,
-          stepped: true,
-          finished: true,
-          error: `chooseUpgrade rejected choice ${postChoice} at tick ${sim.tick}`,
-        };
-      }
+  if (isInteractiveDraftStatus(sim.status)) {
+    const postDrain = drainDraftActionsAtCurrentTick(sim, consumeAction, engine, eventsOut);
+    if (!postDrain.ok) {
+      return {
+        ok: false,
+        stepped: true,
+        finished: true,
+        error: postDrain.error,
+      };
     }
   }
 
@@ -801,14 +1190,17 @@ export function stepReplayTick(sim, player, engine, options = {}) {
 }
 
 /**
- * Headlessly replays a serialized `AR1.` replay string against the simulation engine
+ * Headlessly replays a serialized `AR2.` or `AR1.` replay string against the simulation engine
  * and returns the strict deterministic verification summary.
  *
  * @param {string} code
  * @param {{
  *   createSimulation: (opts: { seed: number, difficulty: string, mode: string }) => any,
  *   stepSimulation: (sim: any, input: { buttons: number, aimByte: number, aimAngle: number }, eventsOut?: any[]) => any,
- *   chooseUpgrade: (sim: any, choiceIndex: number, eventsOut?: any[]) => boolean
+ *   chooseUpgrade: (sim: any, choiceIndex: number, eventsOut?: any[]) => boolean,
+ *   rerollUpgradeDraft?: (sim: any, eventsOut?: any[]) => boolean,
+ *   banishUpgradeChoice?: (sim: any, choiceIndex: number, eventsOut?: any[]) => boolean,
+ *   chooseAnomaly?: (sim: any, choiceIndex: number, eventsOut?: any[]) => boolean
  * }} engine
  * @param {string | null} [expectedHash]
  * @returns {{
@@ -838,7 +1230,14 @@ export function verifyReplay(code, engine, expectedHash = null) {
     );
   }
 
-  const { createSimulation, stepSimulation, chooseUpgrade } = engine;
+  const {
+    createSimulation,
+    stepSimulation,
+    chooseUpgrade,
+    rerollUpgradeDraft,
+    banishUpgradeChoice,
+    chooseAnomaly,
+  } = engine;
   const hasExpectedHash = Boolean(expectedHash);
 
   let decoded;
@@ -868,27 +1267,35 @@ export function verifyReplay(code, engine, expectedHash = null) {
     mode: decoded.mode,
   });
 
-  const upgradeQueues = new Map();
-  let remainingUpgrades = 0;
-  for (let i = 0; i < player.upgradeChoices.length; i += 1) {
-    const [tick, choiceIndex] = player.upgradeChoices[i];
-    let queue = upgradeQueues.get(tick);
+  const actionQueues = new Map();
+  let remainingActions = 0;
+  for (let i = 0; i < player.draftActions.length; i += 1) {
+    const action = player.draftActions[i];
+    let queue = actionQueues.get(action.tick);
     if (!queue) {
       queue = [];
-      upgradeQueues.set(tick, queue);
+      actionQueues.set(action.tick, queue);
     }
-    queue.push(choiceIndex);
-    remainingUpgrades += 1;
+    queue.push(action);
+    remainingActions += 1;
   }
 
-  function consumeUpgradeAtTick(tick) {
-    const queue = upgradeQueues.get(tick);
+  function consumeDraftActionAtTick(tick) {
+    const queue = actionQueues.get(tick);
     if (!queue || queue.length === 0) {
       return null;
     }
-    remainingUpgrades -= 1;
+    remainingActions -= 1;
     return queue.shift();
   }
+
+  const stepEngine = {
+    stepSimulation,
+    chooseUpgrade,
+    rerollUpgradeDraft,
+    banishUpgradeChoice,
+    chooseAnomaly,
+  };
 
   const totalTicks = player.totalTicks();
   const events = [];
@@ -896,24 +1303,24 @@ export function verifyReplay(code, engine, expectedHash = null) {
   let error = null;
 
   if (totalTicks === 0) {
-    if (sim.status === 'upgrade_draft') {
-      const choice = consumeUpgradeAtTick(sim.tick);
-      if (choice !== null) {
-        events.length = 0;
-        if (!chooseUpgrade(sim, choice, events)) {
-          valid = false;
-          error = `chooseUpgrade rejected choice ${choice} at tick ${sim.tick}`;
-        }
+    if (isInteractiveDraftStatus(sim.status)) {
+      const drainRes = drainDraftActionsAtCurrentTick(
+        sim,
+        consumeDraftActionAtTick,
+        stepEngine,
+        events
+      );
+      if (!drainRes.ok) {
+        valid = false;
+        error = drainRes.error;
       }
     }
   } else {
     for (let i = 0; i < totalTicks; i += 1) {
-      const stepRes = stepReplayTick(
-        sim,
-        player,
-        { stepSimulation, chooseUpgrade },
-        { eventsOut: events, consumeUpgrade: consumeUpgradeAtTick }
-      );
+      const stepRes = stepReplayTick(sim, player, stepEngine, {
+        eventsOut: events,
+        consumeDraftAction: consumeDraftActionAtTick,
+      });
       if (!stepRes.ok) {
         valid = false;
         error = stepRes.error;
@@ -927,16 +1334,16 @@ export function verifyReplay(code, engine, expectedHash = null) {
     }
   }
 
-  if (valid && remainingUpgrades > 0) {
+  if (valid && remainingActions > 0) {
     const unconsumedTicks = [];
-    for (const [tick, queue] of upgradeQueues.entries()) {
+    for (const [tick, queue] of actionQueues.entries()) {
       for (let k = 0; k < queue.length; k += 1) {
         unconsumedTicks.push(tick);
       }
     }
     unconsumedTicks.sort((a, b) => a - b);
     valid = false;
-    error = `Unconsumed upgrade choice(s) for tick(s) that never entered upgrade_draft: ${unconsumedTicks.join(', ')}`;
+    error = `Unconsumed draft/upgrade action(s) for tick(s) that never entered draft/anomaly: ${unconsumedTicks.join(', ')}`;
   }
 
   const finalHash =

@@ -4,6 +4,7 @@ import { MAX_REPLAY_CODE_CHARS } from './replay.js';
 export const STORAGE_KEYS = Object.freeze({
   LEADERBOARD: 'aether_rift_leaderboard_v1',
   SETTINGS: 'aether_rift_settings_v1',
+  LORE_CODEX: 'aether_rift_codex_v2',
 });
 
 export const DEFAULT_SETTINGS = Object.freeze({
@@ -12,13 +13,17 @@ export const DEFAULT_SETTINGS = Object.freeze({
   reducedMotion: false,
   showTelemetry: false,
   difficulty: 'standard',
+  agentMode: false,
+  aiOverlay: true,
 });
 
 const MAX_LEADERBOARD_RECORDS = 25;
+const MAX_LORE_CODEX_ENTRIES = 128;
 const ALLOWED_MODES = new Set(['arcade', 'daily', 'custom', 'endless']);
 const UNSAFE_TEXT_RE = /[\u0000-\u001f\u007f<>'"`\\]/g;
 const SAFE_HASH_RE = /^[0-9a-fA-F]{1,16}$/;
 const SAFE_REPLAY_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_LORE_ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 
 function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -157,6 +162,31 @@ function compareRunRecords(a, b) {
   return 0;
 }
 
+function sanitizeLoreId(value) {
+  if (typeof value !== 'string') {
+    return '';
+  }
+  const cleaned = sanitizeText(value, 64);
+  return SAFE_LORE_ID_RE.test(cleaned) ? cleaned : '';
+}
+
+function sanitizeLoreIds(raw) {
+  const source = raw instanceof Set ? Array.from(raw) : raw;
+  if (!Array.isArray(source)) {
+    return null;
+  }
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < source.length && out.length < MAX_LORE_CODEX_ENTRIES; i += 1) {
+    const id = sanitizeLoreId(source[i]);
+    if (id.length > 0 && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
 function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
   const next = {
     muted: base.muted,
@@ -164,6 +194,8 @@ function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
     reducedMotion: base.reducedMotion,
     showTelemetry: base.showTelemetry,
     difficulty: base.difficulty,
+    agentMode: base.agentMode,
+    aiOverlay: base.aiOverlay,
   };
 
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -184,6 +216,12 @@ function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
   }
   if (typeof raw.difficulty === 'string') {
     next.difficulty = sanitizeDifficulty(raw.difficulty, next.difficulty);
+  }
+  if (typeof raw.agentMode === 'boolean') {
+    next.agentMode = raw.agentMode;
+  }
+  if (typeof raw.aiOverlay === 'boolean') {
+    next.aiOverlay = raw.aiOverlay;
   }
 
   return next;
@@ -275,7 +313,7 @@ export function saveRunRecord(storage, record) {
 /**
  * Loads persisted user settings merged with `DEFAULT_SETTINGS`.
  * @param {Storage | null | undefined} storage
- * @returns {{ muted: boolean, volume: number, reducedMotion: boolean, showTelemetry: boolean, difficulty: string }}
+ * @returns {{ muted: boolean, volume: number, reducedMotion: boolean, showTelemetry: boolean, difficulty: string, agentMode: boolean, aiOverlay: boolean }}
  */
 export function loadSettings(storage) {
   const parsed = safeParseJson(safeGetItem(storage, STORAGE_KEYS.SETTINGS));
@@ -286,11 +324,39 @@ export function loadSettings(storage) {
  * Merges a partial settings patch into current settings, sanitizes, persists, and returns it.
  * @param {Storage | null | undefined} storage
  * @param {Record<string, unknown>} partial
- * @returns {{ muted: boolean, volume: number, reducedMotion: boolean, showTelemetry: boolean, difficulty: string }}
+ * @returns {{ muted: boolean, volume: number, reducedMotion: boolean, showTelemetry: boolean, difficulty: string, agentMode: boolean, aiOverlay: boolean }}
  */
 export function saveSettings(storage, partial) {
   const current = loadSettings(storage);
   const merged = sanitizeSettings(partial, current);
   safeSetItem(storage, STORAGE_KEYS.SETTINGS, JSON.stringify(merged));
   return merged;
+}
+
+/**
+ * Loads and sanitizes the persisted deduplicated array of unlocked Lore Codex IDs.
+ * Gracefully falls back to `[]` if storage is unavailable or JSON is corrupt.
+ * @param {Storage | null | undefined} storage
+ * @returns {string[]}
+ */
+export function loadLoreCodex(storage) {
+  const parsed = safeParseJson(safeGetItem(storage, STORAGE_KEYS.LORE_CODEX));
+  const clean = sanitizeLoreIds(parsed);
+  return clean !== null ? clean : [];
+}
+
+/**
+ * Sanitizes, deduplicates, persists, and returns the array of unlocked Lore Codex IDs.
+ * Gracefully handles storage errors or invalid inputs without throwing.
+ * @param {Storage | null | undefined} storage
+ * @param {string[] | Set<string>} idsArray
+ * @returns {string[]}
+ */
+export function saveLoreCodex(storage, idsArray) {
+  const clean = sanitizeLoreIds(idsArray);
+  if (clean === null) {
+    return loadLoreCodex(storage);
+  }
+  safeSetItem(storage, STORAGE_KEYS.LORE_CODEX, JSON.stringify(clean));
+  return clean;
 }

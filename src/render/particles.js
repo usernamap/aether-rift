@@ -1,6 +1,8 @@
-const MAX_RINGS = 48;
-const MAX_CALLOUTS = 36;
+const MAX_RINGS = 56;
+const MAX_ARCS = 32;
+const MAX_CALLOUTS = 40;
 const COMBO_MILESTONES = [10, 25, 50, 75, 100, 150, 200, 300, 500];
+const ROMAN_LOOPS = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
 
 const DEFAULT_PALETTE = [
   '#5cf6ff', // 0: electric cyan (player / graze / plasma)
@@ -10,14 +12,32 @@ const DEFAULT_PALETTE = [
   '#ffb84d', // 4: solar amber (sniper / juggernaut / nova / combo)
   '#3cf5b4', // 5: prism emerald (fractal / shards / upgrade)
   '#ff5cd8', // 6: hyper magenta (repulsor / boss p2 / laser)
-  '#7ec2ff', // 7: ice blue (chrono shift)
+  '#7ec2ff', // 7: ice blue (chrono shift / cryo)
+  '#ffd166', // 8: radiant overclock gold (synergy / crit / ascension)
+  '#ff7b39', // 9: magnetar solar orange (lancer / solar flare / helios)
 ];
 
 const TWO_PI = Math.PI * 2;
 const ALPHA_BANDS = [0.22, 0.56, 0.92];
 
+function formatLoopRoman(n) {
+  const num = Math.max(1, n | 0);
+  return num <= ROMAN_LOOPS.length ? ROMAN_LOOPS[num - 1] : String(num);
+}
+
+function getBossShortTitle(ev, sim) {
+  const bossId = ev?.bossId || sim?.boss?.bossId || '';
+  if (bossId === 'helios') return 'HELIOS VORTEX';
+  if (bossId === 'chronos') return 'CHRONOS WEAVER';
+  if (bossId === 'leviathan') return 'FRACTAL LEVIATHAN';
+  if (bossId === 'sovereign') return 'NULL SOVEREIGN';
+  if (bossId === 'architect') return 'ARCHITECT';
+  const raw = ev?.bossName || ev?.name || sim?.boss?.baseName || sim?.boss?.name || 'APEX ENTITY';
+  return String(raw).split('·')[0].trim().toUpperCase();
+}
+
 /**
- * Pre-allocated zero-GC ring-buffer particle, shockwave ring, and floating callout system.
+ * Pre-allocated zero-GC ring-buffer particle, shockwave ring, lightning arc, and floating callout system.
  */
 export class ParticleSystem {
   constructor(maxParticles = 1024) {
@@ -56,6 +76,20 @@ export class ParticleSystem {
     this.ringCursor = 0;
     this.activeRingCount = 0;
 
+    // Pre-allocated transient electric/phase arc pool (arc_chain, boss_blink, enemy_blink)
+    this.arcActive = new Uint8Array(MAX_ARCS);
+    this.arcX1 = new Float32Array(MAX_ARCS);
+    this.arcY1 = new Float32Array(MAX_ARCS);
+    this.arcX2 = new Float32Array(MAX_ARCS);
+    this.arcY2 = new Float32Array(MAX_ARCS);
+    this.arcLife = new Float32Array(MAX_ARCS);
+    this.arcMaxLife = new Float32Array(MAX_ARCS);
+    this.arcWidth = new Float32Array(MAX_ARCS);
+    this.arcColorIdx = new Uint8Array(MAX_ARCS);
+    this.arcSeed = new Float32Array(MAX_ARCS);
+    this.arcCursor = 0;
+    this.activeArcCount = 0;
+
     // Pre-allocated floating callout text pool (mutated in-place, zero GC)
     this.callouts = new Array(MAX_CALLOUTS);
     for (let i = 0; i < MAX_CALLOUTS; i++) {
@@ -80,6 +114,7 @@ export class ParticleSystem {
     this.grazeCalloutCooldown = 0;
     this.grazeBurstAccum = 0;
     this.chronoCalloutCooldown = 0;
+    this.critCalloutCooldown = 0;
     this.lastComboMilestone = 0;
     this.lastGrazeCount = 0;
   }
@@ -108,11 +143,14 @@ export class ParticleSystem {
     if (existing !== undefined) return existing;
 
     // Heuristic map for common simulation colors to stay within tight batched palette
-    if (key.includes('ff3') || key.includes('ff4') || key.includes('f43') || key.includes('ef4') || key === 'red' || key === 'crimson') return 3;
-    if (key.includes('ff5c') || key.includes('f0f') || key.includes('ec4') || key === 'magenta' || key === 'pink') return 6;
-    if (key.includes('ffb') || key.includes('ffa') || key.includes('f59') || key.includes('fb9') || key === 'amber' || key === 'orange' || key === 'gold') return 4;
-    if (key.includes('a85') || key.includes('b75') || key.includes('9d5') || key.includes('8b5') || key === 'violet' || key === 'purple') return 2;
-    if (key.includes('34d') || key.includes('2ef') || key.includes('10b') || key.includes('4ad') || key === 'emerald' || key === 'green') return 5;
+    if (key.includes('ffd1') || key.includes('fff0') || key.includes('ffe') || key === 'gold' || key === 'yellow') return 8;
+    if (key.includes('ff7b') || key.includes('ff8a') || key.includes('ff55') || key.includes('ff4e') || key === 'orange') return 9;
+    if (key.includes('ff3') || key.includes('ff4f') || key.includes('f43') || key.includes('ef4') || key === 'red' || key === 'crimson') return 3;
+    if (key.includes('ff44') || key.includes('ff5c') || key.includes('ff70') || key.includes('f0f') || key.includes('ec4') || key === 'magenta' || key === 'pink') return 6;
+    if (key.includes('ffb') || key.includes('ffa') || key.includes('f59') || key.includes('fb9') || key === 'amber') return 4;
+    if (key.includes('a85') || key.includes('b56') || key.includes('b75') || key.includes('c47') || key.includes('c65') || key.includes('9d5') || key.includes('8b5') || key === 'violet' || key === 'purple') return 2;
+    if (key.includes('34d') || key.includes('2ef') || key.includes('3ef') || key.includes('5cf') || key.includes('10b') || key.includes('33f') || key === 'emerald' || key === 'green') return 5;
+    if (key.includes('9cd') || key.includes('7cc') || key.includes('78a') || key.includes('7ec') || key === 'ice') return 7;
     if (key === '#fff' || key === '#ffffff' || key === 'white') return 1;
 
     if (this.palette.length < 16) {
@@ -127,10 +165,13 @@ export class ParticleSystem {
   reset() {
     this.active.fill(0);
     this.ringActive.fill(0);
+    this.arcActive.fill(0);
     this.cursor = 0;
     this.activeCount = 0;
     this.ringCursor = 0;
     this.activeRingCount = 0;
+    this.arcCursor = 0;
+    this.activeArcCount = 0;
     for (let i = 0; i < MAX_CALLOUTS; i++) {
       this.callouts[i].active = false;
     }
@@ -138,6 +179,7 @@ export class ParticleSystem {
     this.grazeCalloutCooldown = 0;
     this.grazeBurstAccum = 0;
     this.chronoCalloutCooldown = 0;
+    this.critCalloutCooldown = 0;
     this.lastComboMilestone = 0;
     this.lastGrazeCount = 0;
   }
@@ -191,6 +233,27 @@ export function spawnRing(ps, x, y, startR, maxR, life, colorOrIdx, lineWidth = 
   ps.ringColorIdx[slot] = ps.resolveColor(colorOrIdx);
 }
 
+export function spawnArc(ps, x1, y1, x2, y2, life = 0.22, colorOrIdx = 5, lineWidth = 2.0) {
+  if (!ps) return;
+  const slot = ps.arcCursor;
+  ps.arcCursor = (slot + 1) % MAX_ARCS;
+
+  if (!ps.arcActive[slot]) {
+    ps.arcActive[slot] = 1;
+    ps.activeArcCount++;
+  }
+
+  ps.arcX1[slot] = x1;
+  ps.arcY1[slot] = y1;
+  ps.arcX2[slot] = x2;
+  ps.arcY2[slot] = y2;
+  ps.arcLife[slot] = life;
+  ps.arcMaxLife[slot] = life > 0.01 ? life : 0.01;
+  ps.arcWidth[slot] = lineWidth;
+  ps.arcColorIdx[slot] = ps.resolveColor(colorOrIdx);
+  ps.arcSeed[slot] = ps.nextRand() * 100;
+}
+
 export function spawnCallout(ps, x, y, text, color = '#5cf6ff', scale = 1.0, life = 0.95) {
   if (!text) return;
   const slot = ps.calloutCursor;
@@ -198,8 +261,8 @@ export function spawnCallout(ps, x, y, text, color = '#5cf6ff', scale = 1.0, lif
   const c = ps.callouts[slot];
   c.active = true;
   // Clamp safely inside logical arena margins so callouts never clip offscreen
-  c.x = x < 64 ? 64 : x > 1216 ? 1216 : x;
-  c.y = y < 48 ? 48 : y > 690 ? 690 : y;
+  c.x = x < 84 ? 84 : x > 1196 ? 1196 : x;
+  c.y = y < 58 ? 58 : y > 670 ? 670 : y;
   c.vy = -38 - scale * 12;
   c.text = text;
   c.color = color;
@@ -231,7 +294,7 @@ function spawnBurst(ps, x, y, count, speedMin, speedMax, sizeMin, sizeMax, lifeM
 }
 
 /**
- * Translates simulation events into zero-GC particles, shockwaves, and floating callouts.
+ * Translates simulation events into zero-GC particles, shockwaves, electric arcs, and floating callouts.
  * Optional 4th `sim` parameter enables automatic combo milestone & graze nova callouts.
  */
 export function emitFromEvents(ps, events, reducedMotion = false, sim = null) {
@@ -275,7 +338,38 @@ export function emitFromEvents(ps, events, reducedMotion = false, sim = null) {
           break;
         }
 
+        case 'aegis_break': {
+          spawnRing(ps, ex, ey, 14, reducedMotion ? 85 : 145, 0.46, 0, 3.8);
+          spawnRing(ps, ex, ey, 10, reducedMotion ? 58 : 102, 0.34, 1, 2.4);
+          spawnBurst(ps, ex, ey, Math.max(6, Math.round(24 * density)), 110, 360, 2.2, 4.0, 0.24, 0.52, 0, 1, 2, 0.91);
+          spawnCallout(ps, ex, ey - 32, 'AEGIS ABSORBED', '#7cf2ff', 1.16, 1.0);
+          break;
+        }
+
+        case 'crit_hit': {
+          const sparkCount = Math.max(2, Math.round(6 * density));
+          for (let k = 0; k < sparkCount; k++) {
+            const a = (k * TWO_PI) / sparkCount + 0.4;
+            const sp = ps.randRange(120, 270);
+            spawnParticle(ps, ex, ey, Math.cos(a) * sp, Math.sin(a) * sp, 2.0, 0.2, 8, 0, 0.88);
+          }
+          spawnParticle(ps, ex, ey, 0, 0, 3.2, 0.16, 8, 1, 0.9);
+          if (ps.critCalloutCooldown <= 0) {
+            spawnCallout(ps, ex + ps.randRange(-14, 14), ey - 18, 'CRIT!', '#fff066', 0.92, 0.58);
+            ps.critCalloutCooldown = 0.22;
+          }
+          break;
+        }
+
         case 'player_graze': {
+          if (ev.id === 'syn_temporal_supernova') {
+            spawnRing(ps, ex, ey, 18, 290, 0.62, 6, 4.6);
+            spawnRing(ps, ex, ey, 12, 225, 0.48, 8, 3.2);
+            spawnRing(ps, ex, ey, 8, 165, 0.36, 0, 2.2);
+            spawnBurst(ps, ex, ey, Math.max(10, Math.round(48 * density)), 160, 520, 2.2, 4.2, 0.32, 0.68, 6, 8, 2, 0.92);
+            spawnCallout(ps, ex, ey - 42, 'TEMPORAL SUPERNOVA!', '#ffd166', 1.5, 1.25);
+            break;
+          }
           if (ev.id === 'grazing_nova' || ev.value === 'nova' || (ev.intensity && ev.intensity >= 2.0)) {
             spawnRing(ps, ex, ey, 16, 235, 0.54, 6, 4.0);
             spawnRing(ps, ex, ey, 10, 180, 0.40, 0, 2.5);
@@ -343,6 +437,55 @@ export function emitFromEvents(ps, events, reducedMotion = false, sim = null) {
           break;
         }
 
+        case 'enemy_blink': {
+          const tx = typeof ev.toX === 'number' ? ev.toX : ex;
+          const ty = typeof ev.toY === 'number' ? ev.toY : ey;
+          spawnRing(ps, ex, ey, 22, 6, 0.26, 0, 1.8);
+          spawnRing(ps, tx, ty, 6, 28, 0.28, 0, 2.0);
+          if (!reducedMotion) {
+            spawnArc(ps, ex, ey, tx, ty, 0.24, 0, 1.8);
+            spawnBurst(ps, tx, ty, 6, 60, 180, 1.4, 2.4, 0.16, 0.30, 0, 1, 0, 0.90);
+          }
+          break;
+        }
+
+        case 'enemy_telegraph': {
+          spawnRing(ps, ex, ey, 26, 8, 0.30, 9, 1.8);
+          break;
+        }
+
+        case 'elite_volatile': {
+          spawnRing(ps, ex, ey, 10, reducedMotion ? 74 : 118, 0.44, 9, 3.2);
+          spawnBurst(ps, ex, ey, Math.max(6, Math.round(24 * density)), 100, 340, 2.0, 3.6, 0.22, 0.46, 9, 3, 0, 0.91);
+          spawnCallout(ps, ex, ey - 26, 'VOLATILE BURST', '#ff6e40', 0.96, 0.82);
+          break;
+        }
+
+        case 'arc_chain': {
+          const tx = typeof ev.toX === 'number' ? ev.toX : ex;
+          const ty = typeof ev.toY === 'number' ? ev.toY : ey;
+          const arcCol = ev.color ? col : 5;
+          spawnArc(ps, ex, ey, tx, ty, 0.18, arcCol, 2.0);
+          if (!reducedMotion) {
+            spawnBurst(ps, tx, ty, 3, 50, 150, 1.3, 2.2, 0.12, 0.22, arcCol, 1, 0, 0.88);
+          }
+          break;
+        }
+
+        case 'horizon_detonate': {
+          spawnRing(ps, ex, ey, 118, 16, 0.34, 2, 3.0);
+          spawnRing(ps, ex, ey, 14, reducedMotion ? 95 : 152, 0.48, 8, 3.2);
+          spawnBurst(ps, ex, ey, Math.max(8, Math.round(30 * density)), 90, 360, 1.8, 3.8, 0.24, 0.56, 2, 8, 2, 0.92);
+          break;
+        }
+
+        case 'blink_implosion': {
+          spawnRing(ps, ex, ey, 105, 14, 0.32, 2, 2.8);
+          spawnRing(ps, ex, ey, 12, reducedMotion ? 92 : 148, 0.46, 0, 3.2);
+          spawnBurst(ps, ex, ey, Math.max(8, Math.round(28 * density)), 100, 380, 1.8, 3.6, 0.24, 0.52, 2, 7, 0, 0.91);
+          break;
+        }
+
         case 'shard_pickup': {
           const count = Math.max(2, Math.round(6 * density));
           spawnBurst(ps, ex, ey, count, 45, 160, 1.5, 2.6, 0.16, 0.32, 5, 4, 1, 0.90);
@@ -350,10 +493,26 @@ export function emitFromEvents(ps, events, reducedMotion = false, sim = null) {
         }
 
         case 'boss_spawn': {
-          spawnRing(ps, ex, ey, 24, 290, 0.82, 2, 4.2);
-          spawnRing(ps, ex, ey, 14, 200, 0.62, 0, 2.6);
-          spawnBurst(ps, ex, ey, Math.max(12, Math.round(48 * density)), 120, 460, 2.2, 4.4, 0.4, 0.82, 2, 0, 0, 0.93);
-          spawnCallout(ps, ex, ey - 76, 'SINGULARITY DETECTED', '#d18aff', 1.32, 1.55);
+          const bossCol = ev.color ? col : (sim?.biome?.accent ? ps.resolveColor(sim.biome.accent) : 2);
+          const hexCol = ev.color || sim?.boss?.color || sim?.biome?.accent || '#d18aff';
+          spawnRing(ps, ex, ey, 24, 295, 0.82, bossCol, 4.2);
+          spawnRing(ps, ex, ey, 14, 205, 0.62, 1, 2.6);
+          spawnBurst(ps, ex, ey, Math.max(12, Math.round(48 * density)), 120, 460, 2.2, 4.4, 0.4, 0.82, bossCol, 8, 0, 0.93);
+          const bossLabel = getBossShortTitle(ev, sim);
+          spawnCallout(ps, ex, ey - 76, `${bossLabel} DETECTED`, hexCol, 1.32, 1.55);
+          break;
+        }
+
+        case 'boss_blink': {
+          const tx = typeof ev.toX === 'number' ? ev.toX : ex;
+          const ty = typeof ev.toY === 'number' ? ev.toY : ey;
+          const blinkCol = ev.color ? col : 5;
+          spawnRing(ps, ex, ey, 58, 10, 0.38, blinkCol, 3.0);
+          spawnRing(ps, tx, ty, 12, reducedMotion ? 64 : 112, 0.44, blinkCol, 3.4);
+          spawnArc(ps, ex, ey, tx, ty, 0.34, blinkCol, 3.0);
+          spawnBurst(ps, ex, ey, Math.max(4, Math.round(16 * density)), 70, 240, 1.8, 3.4, 0.22, 0.42, blinkCol, 1, 2, 0.91);
+          spawnBurst(ps, tx, ty, Math.max(6, Math.round(22 * density)), 90, 320, 2.0, 3.8, 0.24, 0.48, blinkCol, 0, 0, 0.92);
+          spawnCallout(ps, tx, ty - 52, 'PHASE BLINK', '#5cff9d', 1.04, 0.85);
           break;
         }
 
@@ -362,26 +521,28 @@ export function emitFromEvents(ps, events, reducedMotion = false, sim = null) {
           const phaseCol = phase >= 3 ? 3 : 6;
           const phaseHex = phase >= 3 ? '#ff647c' : '#ff72e0';
           spawnRing(ps, ex, ey, 20, 320, 0.78, phaseCol, 4.5);
-          spawnRing(ps, ex, ey, 10, 220, 0.55, 4, 2.6);
-          spawnBurst(ps, ex, ey, Math.max(14, Math.round(54 * density)), 140, 520, 2.2, 4.6, 0.38, 0.84, phaseCol, 4, 0, 0.93);
+          spawnRing(ps, ex, ey, 10, 220, 0.55, 8, 2.6);
+          spawnBurst(ps, ex, ey, Math.max(14, Math.round(54 * density)), 140, 520, 2.2, 4.6, 0.38, 0.84, phaseCol, 8, 0, 0.93);
           spawnCallout(ps, ex, ey - 68, `PHASE ${phase}`, phaseHex, 1.55, 1.45);
           break;
         }
 
         case 'boss_pylon_break': {
-          spawnRing(ps, ex, ey, 10, 118, 0.48, 4, 3.2);
-          spawnBurst(ps, ex, ey, Math.max(8, Math.round(26 * density)), 110, 380, 2.0, 4.2, 0.28, 0.58, 4, 2, 2, 0.92);
-          spawnCallout(ps, ex, ey - 24, 'PYLON SHATTERED', '#ffc966', 1.08, 1.05);
+          spawnRing(ps, ex, ey, 10, 118, 0.48, 8, 3.2);
+          spawnBurst(ps, ex, ey, Math.max(8, Math.round(26 * density)), 110, 380, 2.0, 4.2, 0.28, 0.58, 8, 2, 2, 0.92);
+          const tag = ev.bossId === 'leviathan' ? 'NODE SHATTERED' : ev.bossId === 'sovereign' ? 'CROWN SHATTERED' : 'PYLON SHATTERED';
+          spawnCallout(ps, ex, ey - 24, tag, '#ffc966', 1.08, 1.05);
           break;
         }
 
         case 'boss_kill': {
           spawnRing(ps, ex, ey, 24, 420, 1.05, 0, 5.2);
-          spawnRing(ps, ex, ey, 16, 320, 0.82, 4, 3.6);
+          spawnRing(ps, ex, ey, 16, 320, 0.82, 8, 3.6);
           spawnRing(ps, ex, ey, 10, 220, 0.62, 6, 2.8);
-          spawnBurst(ps, ex, ey, Math.max(20, Math.round(78 * density)), 120, 620, 2.4, 5.2, 0.45, 1.15, 4, 0, 0, 0.94);
+          spawnBurst(ps, ex, ey, Math.max(20, Math.round(78 * density)), 120, 620, 2.4, 5.2, 0.45, 1.15, 8, 0, 0, 0.94);
           spawnBurst(ps, ex, ey, Math.max(10, Math.round(32 * density)), 80, 380, 3.2, 5.8, 0.55, 1.25, 6, 1, 2, 0.95);
-          spawnCallout(ps, ex, ey - 44, 'ARCHITECT COLLAPSED!', '#ffe078', 1.6, 1.75);
+          const bossLabel = getBossShortTitle(ev, sim);
+          spawnCallout(ps, ex, ey - 44, `${bossLabel} COLLAPSED!`, '#ffe078', 1.56, 1.75);
           break;
         }
 
@@ -399,10 +560,109 @@ export function emitFromEvents(ps, events, reducedMotion = false, sim = null) {
           const accentIdx = ev.color ? ps.resolveColor(ev.color) : 5;
           spawnRing(ps, px, py, 12, 130, 0.52, accentIdx, 2.8);
           spawnBurst(ps, px, py, Math.max(6, Math.round(22 * density)), 80, 260, 1.8, 3.4, 0.25, 0.55, accentIdx, 0, 1, 0.91);
-          const rawLabel = typeof ev.id === 'string' && ev.id
-            ? ev.id.replace(/_/g, ' ').toUpperCase()
-            : (typeof ev.value === 'string' && ev.value.length <= 26 ? ev.value.toUpperCase() : 'UPGRADE ONLINE');
-          spawnCallout(ps, px, py - 38, rawLabel, ev.color || '#66ffd0', 1.08, 1.15);
+          // Skip redundant callout when Tier-2 synergy_unlock is also firing in the same frame
+          if (ev.tier !== 2 && !(typeof ev.id === 'string' && ev.id.startsWith('syn_'))) {
+            const rawLabel = typeof ev.id === 'string' && ev.id
+              ? ev.id.replace(/^(asc_|pact_)/, '').replace(/_/g, ' ').toUpperCase()
+              : (typeof ev.value === 'string' && ev.value.length <= 26 ? ev.value.toUpperCase() : 'UPGRADE ONLINE');
+            spawnCallout(ps, px, py - 38, rawLabel, ev.color || '#66ffd0', 1.08, 1.15);
+          }
+          break;
+        }
+
+        case 'synergy_unlock': {
+          // Epic Overclock Gold Burst + Triple Shockwave + Hero Callout!
+          const px = sim?.player?.x ?? ex;
+          const py = sim?.player?.y ?? ey;
+          const accentIdx = ev.color ? ps.resolveColor(ev.color) : 8;
+          spawnRing(ps, px, py, 16, reducedMotion ? 160 : 340, 0.92, 8, 5.0);
+          spawnRing(ps, px, py, 10, reducedMotion ? 120 : 250, 0.72, 1, 3.4);
+          spawnRing(ps, px, py, 8, reducedMotion ? 90 : 185, 0.56, accentIdx, 2.6);
+          spawnBurst(ps, px, py, Math.max(16, Math.round(64 * density)), 110, 520, 2.2, 4.6, 0.38, 0.95, 8, 1, 0, 0.93);
+          spawnBurst(ps, px, py, Math.max(10, Math.round(32 * density)), 70, 340, 2.8, 5.2, 0.45, 1.05, 8, accentIdx, 2, 0.94);
+          spawnBurst(ps, px, py, Math.max(6, Math.round(18 * density)), 50, 220, 2.0, 3.6, 0.35, 0.85, 8, 1, 1, 0.92);
+          const synLabel = typeof ev.name === 'string' && ev.name
+            ? `⚡ ${ev.name.toUpperCase()}`
+            : typeof ev.id === 'string' && ev.id
+              ? `⚡ ${ev.id.replace(/^syn_/, '').replace(/_/g, ' ').toUpperCase()}`
+              : '⚡ OVERCLOCK SYNERGY!';
+          spawnCallout(ps, px, py - 54, synLabel, '#ffd166', 1.56, 1.75);
+          break;
+        }
+
+        case 'upgrade_reroll': {
+          const px = sim?.player?.x ?? ex;
+          const py = sim?.player?.y ?? ey;
+          spawnRing(ps, px, py, 14, reducedMotion ? 75 : 128, 0.44, 0, 2.4);
+          spawnRing(ps, px, py, 64, 18, 0.34, 2, 1.8);
+          spawnBurst(ps, px, py, Math.max(6, Math.round(18 * density)), 70, 240, 1.6, 3.0, 0.22, 0.46, 0, 2, 1, 0.90);
+          spawnCallout(ps, px, py - 34, 'DRAFT REROLLED', '#7df6ff', 1.04, 0.95);
+          break;
+        }
+
+        case 'upgrade_banish': {
+          const px = sim?.player?.x ?? ex;
+          const py = sim?.player?.y ?? ey;
+          spawnRing(ps, px, py, reducedMotion ? 56 : 96, 12, 0.42, 3, 2.8);
+          spawnBurst(ps, px, py, Math.max(6, Math.round(20 * density)), 80, 280, 2.0, 3.6, 0.24, 0.50, 3, 6, 2, 0.91);
+          spawnCallout(ps, px, py - 34, 'MODULE BANISHED', '#ff6488', 1.04, 0.95);
+          break;
+        }
+
+        case 'anomaly_resolve': {
+          const px = sim?.player?.x ?? ex;
+          const py = sim?.player?.y ?? ey;
+          spawnRing(ps, px, py, 14, reducedMotion ? 115 : 200, 0.64, 2, 3.2);
+          spawnRing(ps, px, py, 10, reducedMotion ? 85 : 140, 0.48, 8, 2.2);
+          spawnBurst(ps, px, py, Math.max(8, Math.round(28 * density)), 85, 310, 1.8, 3.6, 0.28, 0.62, 2, 8, 1, 0.92);
+          spawnCallout(ps, px, py - 42, 'ANOMALY RESOLVED', '#d4a6ff', 1.18, 1.2);
+          break;
+        }
+
+        case 'lore_unlock': {
+          const lx = 640;
+          const ly = 112;
+          spawnRing(ps, lx, ly, 12, reducedMotion ? 60 : 95, 0.55, 5, 2.0);
+          spawnBurst(ps, lx, ly, Math.max(4, Math.round(14 * density)), 55, 190, 1.5, 2.8, 0.25, 0.55, 5, 8, 1, 0.91);
+          spawnCallout(ps, lx, ly, 'CODEX ENTRY UNLOCKED', '#7effd4', 1.02, 1.35);
+          break;
+        }
+
+        case 'biome_shift': {
+          const bCol = ev.color ? col : (sim?.biome?.accent ? ps.resolveColor(sim.biome.accent) : 0);
+          spawnRing(ps, 640, 360, 40, reducedMotion ? 260 : 580, 0.95, bCol, 3.6);
+          spawnRing(ps, 640, 360, 20, reducedMotion ? 180 : 410, 0.72, 1, 2.2);
+          spawnBurst(ps, 640, 360, Math.max(10, Math.round(36 * density)), 140, 480, 1.8, 3.6, 0.35, 0.85, bCol, 1, 1, 0.94);
+          break;
+        }
+
+        case 'loop_ascension': {
+          const loopNum = typeof ev.value === 'number' ? ev.value : (sim?.loopCount || 2);
+          spawnRing(ps, 640, 360, 30, reducedMotion ? 300 : 640, 1.1, 8, 5.0);
+          spawnRing(ps, 640, 360, 18, reducedMotion ? 210 : 460, 0.86, 6, 3.4);
+          spawnRing(ps, 640, 360, 12, reducedMotion ? 140 : 300, 0.64, 1, 2.4);
+          spawnBurst(ps, 640, 360, Math.max(16, Math.round(56 * density)), 140, 560, 2.4, 5.0, 0.45, 1.15, 8, 6, 2, 0.94);
+          spawnCallout(ps, 640, 250, `LOOP ${formatLoopRoman(loopNum)} ASCENDED!`, '#ffd166', 1.65, 1.85);
+          break;
+        }
+
+        case 'solar_flare': {
+          const ang = typeof ev.value === 'number' ? ev.value : 0;
+          const cosA = Math.cos(ang);
+          const sinA = Math.sin(ang);
+          spawnRing(ps, ex, ey, 16, reducedMotion ? 90 : 175, 0.52, 9, 3.4);
+          spawnRing(ps, ex, ey, 10, reducedMotion ? 60 : 120, 0.38, 8, 2.2);
+          const count = Math.max(6, Math.round(28 * density));
+          for (let k = 0; k < count; k++) {
+            const along = ps.randRange(-360, 360);
+            const px = ex + cosA * along;
+            const py = ey + sinA * along;
+            const perpSign = (k & 1) === 0 ? 1 : -1;
+            const spd = ps.randRange(90, 290);
+            const vx = cosA * ps.randRange(-90, 90) - sinA * perpSign * spd;
+            const vy = sinA * ps.randRange(-90, 90) + cosA * perpSign * spd;
+            spawnParticle(ps, px, py, vx, vy, ps.randRange(1.8, 3.6), ps.randRange(0.22, 0.52), (k & 2) === 0 ? 8 : 9, 0, 0.91);
+          }
           break;
         }
 
@@ -455,7 +715,7 @@ export function emitFromEvents(ps, events, reducedMotion = false, sim = null) {
 }
 
 /**
- * Advances all particles, shockwaves, and floating callouts in-place with zero allocations.
+ * Advances all particles, shockwaves, electric arcs, and floating callouts in-place with zero allocations.
  */
 export function updateParticles(ps, dt) {
   if (!ps || dt <= 0) return;
@@ -464,6 +724,7 @@ export function updateParticles(ps, dt) {
 
   if (ps.grazeCalloutCooldown > 0) ps.grazeCalloutCooldown -= clampedDt;
   if (ps.chronoCalloutCooldown > 0) ps.chronoCalloutCooldown -= clampedDt;
+  if (ps.critCalloutCooldown > 0) ps.critCalloutCooldown -= clampedDt;
 
   // Update particles
   if (ps.activeCount > 0) {
@@ -505,6 +766,22 @@ export function updateParticles(ps, dt) {
     ps.activeRingCount = ringsLeft;
   }
 
+  // Update transient lightning / blink arcs
+  if (ps.activeArcCount > 0) {
+    let arcsLeft = 0;
+    for (let i = 0; i < MAX_ARCS; i++) {
+      if (!ps.arcActive[i]) continue;
+      const nl = ps.arcLife[i] - clampedDt;
+      if (nl <= 0) {
+        ps.arcActive[i] = 0;
+        continue;
+      }
+      ps.arcLife[i] = nl;
+      arcsLeft++;
+    }
+    ps.activeArcCount = arcsLeft;
+  }
+
   // Update floating callouts
   for (let i = 0; i < MAX_CALLOUTS; i++) {
     const c = ps.callouts[i];
@@ -520,7 +797,7 @@ export function updateParticles(ps, dt) {
 }
 
 /**
- * Renders additive shockwave rings, batched velocity-stretched sparks/orbs/shards,
+ * Renders additive shockwave rings, electric/blink arcs, batched velocity-stretched sparks/orbs/shards,
  * and crisp floating callout text with zero shadowBlur overhead.
  */
 export function drawParticles(ctx, ps) {
@@ -554,6 +831,54 @@ export function drawParticles(ctx, ps) {
       ctx.lineWidth = Math.max(0.8, ps.ringWidth[i] * (1 - t * 0.5));
       ctx.beginPath();
       ctx.arc(ps.ringX[i], ps.ringY[i], r, 0, TWO_PI);
+      ctx.stroke();
+    }
+  }
+
+  // 1b. Transient Lightning & Phase-Blink Arcs (zero shadowBlur, deterministic jagged segments)
+  if (ps.activeArcCount > 0) {
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (let i = 0; i < MAX_ARCS; i++) {
+      if (!ps.arcActive[i]) continue;
+      const frac = ps.arcLife[i] / ps.arcMaxLife[i];
+      const x1 = ps.arcX1[i];
+      const y1 = ps.arcY1[i];
+      const x2 = ps.arcX2[i];
+      const y2 = ps.arcY2[i];
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 2) continue;
+
+      const nx = -dy / dist;
+      const ny = dx / dist;
+      const amp = Math.min(18, dist * 0.12);
+      const seed = ps.arcSeed[i];
+      const col = ps.palette[ps.arcColorIdx[i]] || '#3cf5b4';
+
+      const buildPath = () => {
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        for (let s = 1; s < 5; s++) {
+          const u = s * 0.2;
+          const jitter = Math.sin(seed + s * 3.7 + frac * 14) * amp * Math.sin(u * Math.PI);
+          ctx.lineTo(x1 + dx * u + nx * jitter, y1 + dy * u + ny * jitter);
+        }
+        ctx.lineTo(x2, y2);
+      };
+
+      ctx.globalAlpha = frac * 0.34;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = ps.arcWidth[i] * 3.0;
+      buildPath();
+      ctx.stroke();
+
+      ctx.globalAlpha = frac * 0.95;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = Math.max(1.0, ps.arcWidth[i] * 0.75);
+      buildPath();
       ctx.stroke();
     }
   }

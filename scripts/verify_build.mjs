@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 /**
- * AETHER RIFT — Build Verifier & Production Bundler
+ * AETHER RIFT v2.0 — Build Verifier & Production Bundler
  *
- * 1. Recursively syntax-checks all .js / .mjs files using `node --check`.
- * 2. Audits `src/engine/*` for zero `Math.random(` or `Date.now(` calls
- *    (allowing `dailySeed.js` default `new Date()`).
+ * 1. Recursively syntax-checks all .js / .mjs files (including `broadcast/*.mjs`) via `node --check`.
+ * 2. Audits `src/engine/*` (including V2 `biomes.js`, `narrative.js`, `aiPilot.js`) for strict determinism:
+ *    zero `Math.random(`, zero `Date.now(` (except `dailySeed.js`), zero `performance.now(`, zero DOM access.
  * 3. Verifies every relative static/dynamic ES module import resolves on disk.
- * 4. Scans source files for accidental secret / credential leaks.
- * 5. Copies the clean static production bundle into `dist/`, validates every
- *    required artifact, and prints `BUILD_METRICS_JSON:{...}`.
+ * 4. Scans source files for accidental secret / credential / stream-key leaks (INV-SEC).
+ * 5. Copies the clean static production bundle into `dist/`, verifies all V2 engine modules &
+ *    `sw.js` `CORE_ASSETS` match `dist/` 1:1, and prints `BUILD_METRICS_JSON:{...}`.
  */
 
 import fs from 'node:fs';
@@ -21,11 +21,39 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const ENGINE_DIR = path.join(ROOT_DIR, 'src', 'engine');
+const BROADCAST_DIR = path.join(ROOT_DIR, 'broadcast');
 
 const IGNORED_DIRS = new Set(['.git', 'dist', 'node_modules', '.cache']);
 const TEXT_EXTENSIONS = new Set([
-  '.js', '.mjs', '.cjs', '.html', '.css', '.json', '.webmanifest', '.yml', '.yaml', '.md', '.txt',
+  '.js', '.mjs', '.cjs', '.html', '.css', '.json', '.webmanifest',
+  '.yml', '.yaml', '.md', '.txt', '.sh', '.example',
 ]);
+
+const REQUIRED_ENGINE_FILES = [
+  'constants.js',
+  'prng.js',
+  'spatialHash.js',
+  'physics.js',
+  'entities.js',
+  'biomes.js',
+  'narrative.js',
+  'upgrades.js',
+  'waves.js',
+  'boss.js',
+  'simulation.js',
+  'aiPilot.js',
+  'replay.js',
+  'dailySeed.js',
+  'storage.js',
+];
+
+const REQUIRED_BROADCAST_FILES = [
+  'ffmpeg_pipeline.mjs',
+  'youtube_chat.mjs',
+  'twitch_chat.mjs',
+  'agent_brain.mjs',
+  'stream_server.mjs',
+];
 
 // Build secret regexes dynamically so this verifier script never self-matches.
 const SECRET_DETECTORS = [
@@ -35,7 +63,10 @@ const SECRET_DETECTORS = [
   { name: 'AWS access key', regex: new RegExp('\\bAK' + 'IA[0-9A-Z]{16}\\b') },
   { name: 'Google API key', regex: new RegExp('\\bAI' + 'za[0-9A-Za-z_-]{35}\\b') },
   { name: 'Slack token', regex: new RegExp('\\bxo' + 'x[baprs]-[0-9A-Za-z-]{10,}') },
-  { name: 'Stripe live key', regex: new RegExp('\\b[sp]k_' + 'live_[0-9A-Za-z]{16,}') },
+  { name: 'Stripe live key', regex: new RegExp('\\b[sp]k_' + 'live_[A-Za-z0-9]{16,}') },
+  { name: 'Twitch OAuth token', regex: new RegExp('\\boa' + 'uth:[a-z0-9]{20,}') },
+  { name: 'YouTube live stream key URL', regex: new RegExp('rtmps?://a\\.rtmp\\.youtube\\.com/li' + 've2/(?!<|\\$|REDACTED)[A-Za-z0-9_-]{12,}') },
+  { name: 'Twitch live stream key URL', regex: new RegExp('rtmp://live\\.twitch\\.tv/a' + 'pp/live_[A-Za-z0-9_-]{12,}') },
   { name: 'Private key header', regex: new RegExp('-----BEGIN [A-Z0-9 ]*' + 'PRIVATE KEY-----') },
 ];
 
@@ -165,7 +196,7 @@ function stripJsComments(source) {
 
     // Identifiers / keywords
     if (/[A-Za-z_$]/.test(ch)) {
-      let start = i;
+      const start = i;
       while (i < n && /[A-Za-z0-9_$]/.test(source[i])) i += 1;
       const word = source.slice(start, i);
       out += word;
@@ -176,7 +207,7 @@ function stripJsComments(source) {
 
     // Numbers
     if (/[0-9]/.test(ch)) {
-      let start = i;
+      const start = i;
       while (i < n && /[0-9a-fA-FxXoObB._eE]/.test(source[i])) i += 1;
       out += source.slice(start, i);
       prevTokenType = 'value';
@@ -217,7 +248,8 @@ function lineOf(text, index) {
 }
 
 /**
- * Step 1: Recursively syntax-check all .js / .mjs files via `node --check`.
+ * Step 1: Recursively syntax-check all .js / .mjs files via `node --check`,
+ * including explicit verification that all V2 `broadcast/*.mjs` scripts exist and parse cleanly.
  */
 function checkSyntax(jsFiles) {
   for (const file of jsFiles) {
@@ -231,16 +263,36 @@ function checkSyntax(jsFiles) {
       errors.push(`[SYNTAX] ${rel}: ${stderr}`);
     }
   }
+
+  let broadcastChecked = 0;
+  for (const name of REQUIRED_BROADCAST_FILES) {
+    const full = path.join(BROADCAST_DIR, name);
+    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+      errors.push(`[BROADCAST] Missing required broadcast module: broadcast/${name}`);
+    } else {
+      broadcastChecked += 1;
+    }
+  }
+
+  return broadcastChecked;
 }
 
 /**
- * Step 2: Scan src/engine/* for determinism violations.
+ * Step 2: Scan src/engine/* (including V2 biomes.js, narrative.js, aiPilot.js) for determinism violations.
  */
 function auditEngineDeterminism() {
   if (!fs.existsSync(ENGINE_DIR)) {
     errors.push('[DETERMINISM] Missing directory src/engine/');
     return 0;
   }
+
+  for (const name of REQUIRED_ENGINE_FILES) {
+    const full = path.join(ENGINE_DIR, name);
+    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+      errors.push(`[DETERMINISM] Missing required V2 engine module: src/engine/${name}`);
+    }
+  }
+
   const engineFiles = walkFiles(ENGINE_DIR, (full) => full.endsWith('.js') || full.endsWith('.mjs'));
   if (engineFiles.length === 0) {
     errors.push('[DETERMINISM] No engine files found in src/engine/');
@@ -263,6 +315,16 @@ function auditEngineDeterminism() {
       if (dateNowMatch) {
         errors.push(`[DETERMINISM] Forbidden Date.now() in ${rel}:${lineOf(code, dateNowMatch.index)}`);
       }
+    }
+
+    const perfNowMatch = /\bperformance\s*\.\s*now\s*\(/.exec(code);
+    if (perfNowMatch) {
+      errors.push(`[DETERMINISM] Forbidden performance.now() in ${rel}:${lineOf(code, perfNowMatch.index)}`);
+    }
+
+    const domMatch = /\b(?:window|document)\s*\./.exec(code);
+    if (domMatch) {
+      errors.push(`[DETERMINISM] Forbidden DOM access (${domMatch[0]}) in ${rel}:${lineOf(code, domMatch.index)}`);
     }
   }
 
@@ -310,7 +372,7 @@ function verifyRelativeImports(jsFiles) {
 function scanForSecrets() {
   const allFiles = walkFiles(ROOT_DIR, (full, name) => {
     const ext = path.extname(name).toLowerCase();
-    return TEXT_EXTENSIONS.has(ext) || name === '.nojekyll';
+    return TEXT_EXTENSIONS.has(ext) || name === '.nojekyll' || name === '.env.example';
   });
 
   for (const file of allFiles) {
@@ -345,6 +407,81 @@ function copyRecursive(src, dst) {
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.copyFileSync(src, dst);
   }
+}
+
+/**
+ * Extracts and validates `CORE_ASSETS` from `dist/sw.js` against `dist/` files 1:1.
+ */
+function verifyServiceWorkerCoreAssets(distFiles) {
+  const swPath = path.join(DIST_DIR, 'sw.js');
+  if (!fs.existsSync(swPath)) {
+    errors.push('[SW] Missing dist/sw.js');
+    return 0;
+  }
+
+  const swRaw = fs.readFileSync(swPath, 'utf8');
+  const swCode = stripJsComments(swRaw);
+  const blockMatch = /\bconst\s+CORE_ASSETS\s*=\s*\[([\s\S]*?)\]\s*;/.exec(swCode);
+  if (!blockMatch) {
+    errors.push('[SW] Could not locate `const CORE_ASSETS = [...]` in sw.js');
+    return 0;
+  }
+
+  const literalRe = /['"]([^'"]+)['"]/g;
+  const declared = [];
+  const seen = new Set();
+  let m;
+  while ((m = literalRe.exec(blockMatch[1])) !== null) {
+    const entry = m[1];
+    if (seen.has(entry)) {
+      errors.push(`[SW] Duplicate CORE_ASSETS entry in sw.js: "${entry}"`);
+    }
+    seen.add(entry);
+    declared.push(entry);
+  }
+
+  if (declared.length === 0) {
+    errors.push('[SW] CORE_ASSETS in sw.js is empty');
+    return 0;
+  }
+
+  const distPathSet = new Set(distFiles.map((f) => f.path));
+  const coveredDistPaths = new Set();
+
+  for (const entry of declared) {
+    if (entry === './') {
+      if (!distPathSet.has('index.html')) {
+        errors.push('[SW] CORE_ASSETS includes "./" but dist/index.html is missing');
+      }
+      coveredDistPaths.add('index.html');
+      continue;
+    }
+
+    if (!entry.startsWith('./')) {
+      errors.push(`[SW] CORE_ASSETS entry must use relative "./" path for subpath safety: "${entry}"`);
+      continue;
+    }
+
+    const rel = entry.slice(2);
+    if (!distPathSet.has(rel)) {
+      errors.push(`[SW] CORE_ASSETS entry "${entry}" does not exist in dist/`);
+    } else {
+      coveredDistPaths.add(rel);
+    }
+  }
+
+  // Ensure every runtime production file in dist/ (excluding sw.js & .nojekyll) is precached
+  const cacheableExtensions = new Set(['.html', '.css', '.js', '.mjs', '.webmanifest']);
+  for (const file of distFiles) {
+    if (file.path === 'sw.js' || file.path === '.nojekyll') continue;
+    const ext = path.extname(file.path).toLowerCase();
+    if (!cacheableExtensions.has(ext)) continue;
+    if (!coveredDistPaths.has(file.path)) {
+      errors.push(`[SW] Production asset "dist/${file.path}" is missing from sw.js CORE_ASSETS`);
+    }
+  }
+
+  return declared.length;
 }
 
 /**
@@ -400,8 +537,16 @@ function assembleDist() {
     }
   }
 
-  // Verify all required outputs exist in dist/.
-  const requiredInDist = ['index.html', 'styles', 'src', 'sw.js', 'manifest.webmanifest', '.nojekyll'];
+  // Verify all required outputs (including V2 engine modules) exist in dist/.
+  const requiredInDist = [
+    'index.html',
+    'styles',
+    'src',
+    'sw.js',
+    'manifest.webmanifest',
+    '.nojekyll',
+    ...REQUIRED_ENGINE_FILES.map((name) => `src/engine/${name}`),
+  ];
   for (const rel of requiredInDist) {
     if (!fs.existsSync(path.join(DIST_DIR, rel))) {
       errors.push(`[BUNDLE] Missing expected output in dist/: ${rel}`);
@@ -428,14 +573,15 @@ function assembleDist() {
   }
   collectDist(DIST_DIR);
 
+  const swCoreAssetCount = verifyServiceWorkerCoreAssets(distFiles);
   const totalBytes = distFiles.reduce((acc, f) => acc + f.bytes, 0);
-  return { fileCount: distFiles.length, totalBytes, distFiles };
+  return { fileCount: distFiles.length, totalBytes, distFiles, swCoreAssetCount };
 }
 
 function main() {
   const jsFiles = walkFiles(ROOT_DIR, (full) => full.endsWith('.js') || full.endsWith('.mjs'));
 
-  checkSyntax(jsFiles);
+  const broadcastFilesChecked = checkSyntax(jsFiles);
   const engineFileCount = auditEngineDeterminism();
   const verifiedImports = verifyRelativeImports(jsFiles);
   const scannedSecretFiles = scanForSecrets();
@@ -453,9 +599,11 @@ function main() {
   const metrics = {
     status: 'ok',
     checkedJsFiles: jsFiles.length,
+    broadcastFilesChecked,
     engineFilesAudited: engineFileCount,
     verifiedRelativeImports: verifiedImports,
     secretScannedFiles: scannedSecretFiles,
+    swCoreAssetCount: bundle.swCoreAssetCount,
     distFileCount: bundle.fileCount,
     distTotalBytes: bundle.totalBytes,
     distFiles: bundle.distFiles.map((f) => f.path),

@@ -1,13 +1,13 @@
 /**
- * AETHER RIFT — Procedural Web Audio API Synthesizer & Adaptive Sound Engine
+ * AETHER RIFT v2.0 — Procedural Web Audio API Synthesizer & Adaptive Sound Engine
  *
  * 100% procedural synthesis with zero external audio assets or URLs.
  * Signal chain:
- *   [SFX Bus + Adaptive Dark-Synth Drone Bus]
+ *   [SFX Bus + Biome-Adaptive Dark-Synth Drone Bus (5 Biomes + Boss & Loop II+ Tension)]
  *     -> Master GainNode
  *     -> Master Low-Pass BiquadFilterNode (14000 Hz <-> 650 Hz in Chrono-Shift)
  *     -> DynamicsCompressorNode
- *     -> AudioContext.destination
+ *     -> AudioContext.destination (+ optional MediaStreamAudioDestinationNode broadcast tap)
  */
 
 const ARENA_W = 1280;
@@ -21,13 +21,86 @@ const MAX_PRIORITY_VOICES = 36;
 
 /**
  * D minor pentatonic scale across 3 octaves (D4..D7) for musical combo chimes.
- * Harmonically locked to the D1/D2/A2 dark-synth drone.
+ * Transposed dynamically via `BIOME_DRONE_PROFILES[i].scaleRatio` to stay
+ * harmonically locked to all 5 biome drone roots.
  */
 const GRAZE_PENTATONIC_HZ = [
   293.66, 349.23, 392.0, 440.0, 523.25,
   587.33, 698.46, 783.99, 880.0, 1046.5,
   1174.66, 1396.91, 1567.98, 1760.0, 2093.0, 2349.32,
 ];
+
+/**
+ * 5 Biome-Adaptive Drone Scales & Roots (A4 = 440 Hz equal temperament).
+ * Index maps directly to `sim.biomeIndex` (0..4):
+ *   0: Accretion Rim    — D1 / D2   (36.71 / 73.42 Hz)
+ *   1: Solar Corona     — E1 / B1   (41.20 / 61.74 Hz)
+ *   2: Quantum Lattice  — F#1 / C#2 (46.25 / 69.30 Hz)
+ *   3: Cryo Nebula      — C1 / G1   (32.70 / 49.00 Hz)
+ *   4: Void Singularity — C#1 / G#1 (34.65 / 51.91 Hz)
+ */
+const BIOME_DRONE_PROFILES = Object.freeze([
+  Object.freeze({
+    id: 'accretion_rim',
+    subHz: 36.71,
+    mainHz: 73.42,
+    fifthHz: 110.0,
+    bossHz: 55.0,
+    tensionHz: 146.83,
+    scaleRatio: 1.0,
+    cutoffOffset: 0,
+    qOffset: 0,
+    lfoRateOffset: 0,
+  }),
+  Object.freeze({
+    id: 'solar_corona',
+    subHz: 41.2,
+    mainHz: 61.74,
+    fifthHz: 123.47,
+    bossHz: 82.41,
+    tensionHz: 164.81,
+    scaleRatio: 1.122462048309373,
+    cutoffOffset: 35,
+    qOffset: 0.3,
+    lfoRateOffset: 0.18,
+  }),
+  Object.freeze({
+    id: 'quantum_lattice',
+    subHz: 46.25,
+    mainHz: 69.3,
+    fifthHz: 138.59,
+    bossHz: 92.5,
+    tensionHz: 185.0,
+    scaleRatio: 1.2599210498948732,
+    cutoffOffset: 25,
+    qOffset: 0.7,
+    lfoRateOffset: 0.26,
+  }),
+  Object.freeze({
+    id: 'cryo_nebula',
+    subHz: 32.7,
+    mainHz: 49.0,
+    fifthHz: 98.0,
+    bossHz: 65.41,
+    tensionHz: 130.81,
+    scaleRatio: 0.8908987181403393,
+    cutoffOffset: -20,
+    qOffset: 0.4,
+    lfoRateOffset: -0.18,
+  }),
+  Object.freeze({
+    id: 'void_singularity',
+    subHz: 34.65,
+    mainHz: 51.91,
+    fifthHz: 103.83,
+    bossHz: 49.0,
+    tensionHz: 138.59,
+    scaleRatio: 0.9438743126816935,
+    cutoffOffset: 15,
+    qOffset: 0.9,
+    lfoRateOffset: 0.12,
+  }),
+]);
 
 /**
  * Per-sound rate-limiting cooldowns (milliseconds) to prevent audio clipping
@@ -46,10 +119,18 @@ const SFX_COOLDOWNS_MS = Object.freeze({
   boss_spawn: 120,
   boss_phase: 120,
   boss_kill: 150,
+  boss_blink: 80,
   wave_clear: 120,
   wave_start: 120,
   upgrade_offer: 120,
   upgrade_pick: 60,
+  upgrade_reroll: 90,
+  upgrade_banish: 90,
+  synergy_unlock: 180,
+  anomaly_resolve: 140,
+  biome_shift: 220,
+  lore_unlock: 140,
+  solar_flare: 180,
   chrono_start: 60,
   chrono_end: 60,
   well_spawn: 90,
@@ -62,8 +143,15 @@ const HIGH_PRIORITY_EVENTS = new Set([
   'boss_phase',
   'boss_pylon_break',
   'boss_kill',
+  'boss_blink',
   'wave_clear',
   'upgrade_pick',
+  'upgrade_reroll',
+  'upgrade_banish',
+  'synergy_unlock',
+  'anomaly_resolve',
+  'biome_shift',
+  'solar_flare',
   'chrono_start',
   'chrono_end',
   'game_over',
@@ -151,6 +239,7 @@ export function createAudioEngine() {
   let masterGain = null;
   let masterFilter = null;
   let compressor = null;
+  let mediaStreamDest = null;
   let sfxBusGain = null;
   let droneBusGain = null;
 
@@ -160,6 +249,8 @@ export function createAudioEngine() {
   let droneFifthOsc = null;
   let droneBossOsc = null;
   let droneBossGain = null;
+  let droneTensionOsc = null;
+  let droneTensionGain = null;
   let droneFilter = null;
   let dronePulseGain = null;
   let droneLfo = null;
@@ -181,6 +272,7 @@ export function createAudioEngine() {
   let lastChronoActive = false;
   let lastShardPickupTime = -10;
   let shardStreak = 0;
+  let activeBiomeIndex = 0;
 
   // Cached parameter targets to avoid spamming identical AudioParam events at 60 FPS
   let lastMasterCutoff = MASTER_CUTOFF_NORMAL;
@@ -192,6 +284,12 @@ export function createAudioEngine() {
   let lastLfoFilterDepth = 60;
   let lastLfoAmpDepth = 0.18;
   let lastBossMix = 0;
+  let lastTensionMix = 0;
+  let lastDroneSubHz = BIOME_DRONE_PROFILES[0].subHz;
+  let lastDroneMainHz = BIOME_DRONE_PROFILES[0].mainHz;
+  let lastDroneFifthHz = BIOME_DRONE_PROFILES[0].fifthHz;
+  let lastDroneBossHz = BIOME_DRONE_PROFILES[0].bossHz;
+  let lastDroneTensionHz = BIOME_DRONE_PROFILES[0].tensionHz;
 
   const lastPlayedMs = new Map();
   const microRng = createLocalNoiseRng(0xa37e51f7);
@@ -208,6 +306,23 @@ export function createAudioEngine() {
 
   function safeFreq(hz) {
     return clamp(hz, 20, maxSafeFreq());
+  }
+
+  function normalizeBiomeIndex(rawIndex) {
+    const parsed = Number(rawIndex);
+    if (!Number.isFinite(parsed)) return activeBiomeIndex;
+    const len = BIOME_DRONE_PROFILES.length;
+    return ((Math.floor(parsed) % len) + len) % len;
+  }
+
+  function resolveBiomeProfile(sim, ev) {
+    if (ev && Number.isFinite(Number(ev.biomeIndex))) {
+      return BIOME_DRONE_PROFILES[normalizeBiomeIndex(ev.biomeIndex)];
+    }
+    if (sim && Number.isFinite(Number(sim.biomeIndex))) {
+      return BIOME_DRONE_PROFILES[normalizeBiomeIndex(sim.biomeIndex)];
+    }
+    return BIOME_DRONE_PROFILES[activeBiomeIndex];
   }
 
   function applyMasterGainSmooth(tau = 0.02) {
@@ -324,15 +439,33 @@ export function createAudioEngine() {
 
     droneAuxNodes = [subMix, mainMix, fifthMix];
 
-    // Boss tension harmonic layer (A1 = 55 Hz dark sawtooth detuned -8 cents)
+    // Boss tension harmonic layer (Biome-adaptive dark sawtooth detuned -8 cents)
+    const initProfile = BIOME_DRONE_PROFILES[0];
     droneBossOsc = ctx.createOscillator();
     droneBossOsc.type = 'sawtooth';
-    droneBossOsc.frequency.setValueAtTime(55.0, now);
+    droneBossOsc.frequency.setValueAtTime(initProfile.bossHz, now);
     droneBossOsc.detune.setValueAtTime(-8, now);
     droneBossGain = ctx.createGain();
     droneBossGain.gain.setValueAtTime(0, now);
     droneBossOsc.connect(droneBossGain);
     droneBossGain.connect(droneFilter);
+
+    // Upper tension harmonic layer for Boss phases & Loop II+ escalation (+11 cents)
+    droneTensionOsc = ctx.createOscillator();
+    droneTensionOsc.type = 'sawtooth';
+    droneTensionOsc.frequency.setValueAtTime(initProfile.tensionHz, now);
+    droneTensionOsc.detune.setValueAtTime(11, now);
+    droneTensionGain = ctx.createGain();
+    droneTensionGain.gain.setValueAtTime(0, now);
+    droneTensionOsc.connect(droneTensionGain);
+    droneTensionGain.connect(droneFilter);
+
+    lastDroneSubHz = initProfile.subHz;
+    lastDroneMainHz = initProfile.mainHz;
+    lastDroneFifthHz = initProfile.fifthHz;
+    lastDroneBossHz = initProfile.bossHz;
+    lastDroneTensionHz = initProfile.tensionHz;
+    lastTensionMix = 0;
 
     // Adaptive Pulse LFO modulating both drone filter cutoff and pulse gain
     droneLfo = ctx.createOscillator();
@@ -353,6 +486,7 @@ export function createAudioEngine() {
     droneMainOsc.start(now);
     droneFifthOsc.start(now);
     droneBossOsc.start(now);
+    droneTensionOsc.start(now);
     droneLfo.start(now);
 
     applyMasterGainSmooth(0.025);
@@ -455,9 +589,10 @@ export function createAudioEngine() {
   function playPlayerGraze(ev, sim) {
     const now = ctx.currentTime;
     const stage = createVoiceStage(ev?.x);
+    const profile = resolveBiomeProfile(sim, ev);
     const combo = Math.max(0, Number(sim?.player?.combo ?? ev?.value ?? 0));
     const idx = Math.min(GRAZE_PENTATONIC_HZ.length - 1, Math.floor(combo * 0.65));
-    const baseHz = GRAZE_PENTATONIC_HZ[idx];
+    const baseHz = GRAZE_PENTATONIC_HZ[idx] * profile.scaleRatio;
     const highComboBoost = combo > 24 ? 1.0 + Math.min(0.12, (combo - 24) * 0.005) : 1.0;
     const freq = safeFreq(baseHz * highComboBoost);
 
@@ -638,11 +773,12 @@ export function createAudioEngine() {
     registerVoiceCleanup(osc, [...stage.nodes, osc, env]);
   }
 
-  function playEnemyKill(ev) {
+  function playEnemyKill(ev, sim) {
     const now = ctx.currentTime;
     const stage = createVoiceStage(ev?.x);
+    const profile = resolveBiomeProfile(sim, ev);
     const rootIdx = Math.floor(microRng() * 5);
-    const baseHz = GRAZE_PENTATONIC_HZ[rootIdx] * 0.75; // D3..C4 range
+    const baseHz = GRAZE_PENTATONIC_HZ[rootIdx] * 0.75 * profile.scaleRatio; // Biome-locked D3..C4 range
 
     // Harmonic fifth burst
     const oscA = ctx.createOscillator();
@@ -715,12 +851,14 @@ export function createAudioEngine() {
     ]);
   }
 
-  function playBossHorn(ev, isPhaseShift) {
+  function playBossHorn(ev, isPhaseShift, sim) {
     const now = ctx.currentTime;
     const stage = createVoiceStage(ev?.x);
+    const profile = resolveBiomeProfile(sim, ev);
     const phaseNum = Math.max(1, Number(ev?.value) || 1);
-    // Deep D1 (36.71 Hz) for spawn, rising ominous tension for phase 2/3
-    const fundamental = isPhaseShift ? (phaseNum >= 3 ? 46.25 : 41.2) : 36.71;
+    // Biome root sub for spawn, rising ominous tension for phase 2/3
+    const phaseScale = isPhaseShift ? (phaseNum >= 3 ? 1.259921 : 1.122462) : 1.0;
+    const fundamental = safeFreq(profile.subHz * phaseScale);
     const duration = isPhaseShift ? 0.88 : 1.22;
 
     // Brassy FM carrier + modulator
@@ -960,9 +1098,10 @@ export function createAudioEngine() {
     registerVoiceCleanup(finalOsc, nodes);
   }
 
-  function playShardPickup(ev) {
+  function playShardPickup(ev, sim) {
     const now = ctx.currentTime;
     const stage = createVoiceStage(ev?.x);
+    const profile = resolveBiomeProfile(sim, ev);
 
     // Subtle rising streak pitch when collecting consecutive shards rapidly
     if (now - lastShardPickupTime < 0.65) {
@@ -972,7 +1111,9 @@ export function createAudioEngine() {
     }
     lastShardPickupTime = now;
 
-    const baseHz = GRAZE_PENTATONIC_HZ[Math.min(GRAZE_PENTATONIC_HZ.length - 1, 5 + shardStreak)];
+    const baseHz =
+      GRAZE_PENTATONIC_HZ[Math.min(GRAZE_PENTATONIC_HZ.length - 1, 5 + shardStreak)] *
+      profile.scaleRatio;
 
     const bell = ctx.createOscillator();
     bell.type = 'sine';
@@ -1181,15 +1322,16 @@ export function createAudioEngine() {
     registerVoiceCleanup(osc, [...stage.nodes, osc, env]);
   }
 
-  function playWaveStart() {
+  function playWaveStart(sim) {
     const now = ctx.currentTime;
+    const profile = resolveBiomeProfile(sim);
     const osc1 = ctx.createOscillator();
     osc1.type = 'sawtooth';
-    osc1.frequency.setValueAtTime(73.42, now); // D2
+    osc1.frequency.setValueAtTime(safeFreq(profile.mainHz), now);
 
     const osc2 = ctx.createOscillator();
     osc2.type = 'triangle';
-    osc2.frequency.setValueAtTime(146.83, now); // D3
+    osc2.frequency.setValueAtTime(safeFreq(profile.mainHz * 2), now);
 
     const lp = ctx.createBiquadFilter();
     lp.type = 'lowpass';
@@ -1296,6 +1438,649 @@ export function createAudioEngine() {
   }
 
   // ---------------------------------------------------------------------------
+  // V2 Procedural SFX Synthesizers (Synergies, Draft Tools, Anomalies, Biomes)
+  // ---------------------------------------------------------------------------
+
+  function playSynergyUnlock(ev, sim) {
+    const now = ctx.currentTime;
+    const stage = createVoiceStage(ev?.x);
+    const profile = resolveBiomeProfile(sim, ev);
+    const nodes = [...stage.nodes];
+    const rootHz = 293.66 * profile.scaleRatio; // Biome-locked D4..F#4 base
+
+    // Deep resonant foundation sub-bloom
+    const sub = ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(safeFreq(rootHz * 0.25), now);
+    sub.frequency.exponentialRampToValueAtTime(safeFreq(rootHz * 0.5), now + 0.14);
+
+    const subEnv = ctx.createGain();
+    subEnv.gain.setValueAtTime(EPS_GAIN, now);
+    subEnv.gain.linearRampToValueAtTime(0.24, now + 0.05);
+    subEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 1.02);
+
+    sub.connect(subEnv);
+    subEnv.connect(stage.input);
+    sub.start(now);
+    sub.stop(now + 1.05);
+    nodes.push(sub, subEnv);
+
+    // Filtered white-noise overclock air gleam
+    const air = ctx.createBufferSource();
+    air.buffer = whiteNoiseBuffer;
+    const airBp = ctx.createBiquadFilter();
+    airBp.type = 'bandpass';
+    airBp.frequency.setValueAtTime(safeFreq(1200), now);
+    airBp.frequency.exponentialRampToValueAtTime(safeFreq(6400), now + 0.42);
+    airBp.Q.setValueAtTime(2.2, now);
+
+    const airEnv = ctx.createGain();
+    airEnv.gain.setValueAtTime(EPS_GAIN, now);
+    airEnv.gain.linearRampToValueAtTime(0.085, now + 0.16);
+    airEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.65);
+
+    air.connect(airBp);
+    airBp.connect(airEnv);
+    airEnv.connect(stage.input);
+    air.start(now);
+    air.stop(now + 0.68);
+    nodes.push(air, airBp, airEnv);
+
+    // Epic ascending shimmering Major9 overclock chord (Root, Maj3, P5, Maj7, Maj9, High5th)
+    const maj9Ratios = [1.0, 1.259921, 1.498307, 1.887749, 2.244924, 2.996614];
+    const chordLp = ctx.createBiquadFilter();
+    chordLp.type = 'lowpass';
+    chordLp.frequency.setValueAtTime(safeFreq(900), now);
+    chordLp.frequency.exponentialRampToValueAtTime(safeFreq(6200), now + 0.34);
+    chordLp.frequency.exponentialRampToValueAtTime(safeFreq(1950), now + 1.12);
+    chordLp.Q.setValueAtTime(1.8, now);
+    chordLp.connect(stage.input);
+    nodes.push(chordLp);
+
+    let finalOsc = sub;
+    for (let i = 0; i < maj9Ratios.length; i++) {
+      const t0 = now + i * 0.052;
+      const hz = safeFreq(rootHz * maj9Ratios[i]);
+
+      const tri = ctx.createOscillator();
+      tri.type = 'triangle';
+      tri.frequency.setValueAtTime(hz, t0);
+
+      const saw = ctx.createOscillator();
+      saw.type = 'sawtooth';
+      saw.frequency.setValueAtTime(hz, t0);
+      saw.detune.setValueAtTime(i % 2 === 0 ? 7 : -7, t0);
+
+      const shimmer = ctx.createOscillator();
+      shimmer.type = 'sine';
+      shimmer.frequency.setValueAtTime(safeFreq(hz * 2.0), t0);
+
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(EPS_GAIN, t0);
+      env.gain.linearRampToValueAtTime(0.092 - i * 0.006, t0 + 0.018);
+      env.gain.exponentialRampToValueAtTime(EPS_GAIN, t0 + 0.86);
+
+      const sawMix = ctx.createGain();
+      sawMix.gain.setValueAtTime(0.32, t0);
+
+      const shimMix = ctx.createGain();
+      shimMix.gain.setValueAtTime(0.24, t0);
+
+      tri.connect(env);
+      saw.connect(sawMix);
+      sawMix.connect(env);
+      shimmer.connect(shimMix);
+      shimMix.connect(env);
+      env.connect(chordLp);
+
+      tri.start(t0);
+      saw.start(t0);
+      shimmer.start(t0);
+      tri.stop(t0 + 0.88);
+      saw.stop(t0 + 0.72);
+      shimmer.stop(t0 + 0.65);
+
+      nodes.push(tri, saw, shimmer, sawMix, shimMix, env);
+      finalOsc = tri;
+    }
+
+    registerVoiceCleanup(finalOsc, nodes);
+  }
+
+  function playUpgradeReroll(ev, sim) {
+    const now = ctx.currentTime;
+    const stage = createVoiceStage(ev?.x);
+    const profile = resolveBiomeProfile(sim, ev);
+    const nodes = [...stage.nodes];
+
+    // Tactile crystalline mechanical shuffle click
+    const click = ctx.createBufferSource();
+    click.buffer = whiteNoiseBuffer;
+    const clickBp = ctx.createBiquadFilter();
+    clickBp.type = 'bandpass';
+    clickBp.frequency.setValueAtTime(safeFreq(3800), now);
+    clickBp.Q.setValueAtTime(3.0, now);
+    const clickEnv = ctx.createGain();
+    clickEnv.gain.setValueAtTime(EPS_GAIN, now);
+    clickEnv.gain.linearRampToValueAtTime(0.11, now + 0.002);
+    clickEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.025);
+
+    click.connect(clickBp);
+    clickBp.connect(clickEnv);
+    clickEnv.connect(stage.input);
+    click.start(now);
+    click.stop(now + 0.03);
+    nodes.push(click, clickBp, clickEnv);
+
+    // Crisp 5-step digital shuffle arpeggio
+    const hp = ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.setValueAtTime(safeFreq(780), now);
+    hp.connect(stage.input);
+    nodes.push(hp);
+
+    const pattern = [2, 5, 3, 7, 9];
+    let lastOsc = click;
+    for (let i = 0; i < pattern.length; i++) {
+      const t0 = now + i * 0.028;
+      const hz = safeFreq(GRAZE_PENTATONIC_HZ[pattern[i]] * profile.scaleRatio);
+
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(hz, t0);
+
+      const ov = ctx.createOscillator();
+      ov.type = 'triangle';
+      ov.frequency.setValueAtTime(safeFreq(hz * 2.0), t0);
+
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(EPS_GAIN, t0);
+      env.gain.linearRampToValueAtTime(0.082 + i * 0.005, t0 + 0.003);
+      env.gain.exponentialRampToValueAtTime(EPS_GAIN, t0 + 0.13);
+
+      const ovGain = ctx.createGain();
+      ovGain.gain.setValueAtTime(0.28, t0);
+
+      osc.connect(env);
+      ov.connect(ovGain);
+      ovGain.connect(env);
+      env.connect(hp);
+
+      osc.start(t0);
+      ov.start(t0);
+      osc.stop(t0 + 0.14);
+      ov.stop(t0 + 0.095);
+
+      nodes.push(osc, ov, ovGain, env);
+      lastOsc = osc;
+    }
+
+    registerVoiceCleanup(lastOsc, nodes);
+  }
+
+  function playUpgradeBanish(ev) {
+    const now = ctx.currentTime;
+    const stage = createVoiceStage(ev?.x);
+
+    // Metallic high-frequency cut transient
+    const sliceNoise = ctx.createBufferSource();
+    sliceNoise.buffer = whiteNoiseBuffer;
+    const sliceHp = ctx.createBiquadFilter();
+    sliceHp.type = 'highpass';
+    sliceHp.frequency.setValueAtTime(safeFreq(2600), now);
+    sliceHp.frequency.exponentialRampToValueAtTime(safeFreq(650), now + 0.095);
+    const sliceEnv = ctx.createGain();
+    sliceEnv.gain.setValueAtTime(EPS_GAIN, now);
+    sliceEnv.gain.linearRampToValueAtTime(0.17, now + 0.003);
+    sliceEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.10);
+
+    const sliceTone = ctx.createOscillator();
+    sliceTone.type = 'square';
+    sliceTone.frequency.setValueAtTime(safeFreq(1480), now);
+    sliceTone.frequency.exponentialRampToValueAtTime(safeFreq(180), now + 0.08);
+    const sliceToneEnv = ctx.createGain();
+    sliceToneEnv.gain.setValueAtTime(EPS_GAIN, now);
+    sliceToneEnv.gain.linearRampToValueAtTime(0.09, now + 0.002);
+    sliceToneEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.085);
+
+    // Deep resonant void-cut sweep
+    const sawA = ctx.createOscillator();
+    sawA.type = 'sawtooth';
+    sawA.frequency.setValueAtTime(196.0, now);
+    sawA.frequency.exponentialRampToValueAtTime(44.0, now + 0.37);
+
+    const sawB = ctx.createOscillator();
+    sawB.type = 'sawtooth';
+    sawB.frequency.setValueAtTime(185.0, now);
+    sawB.frequency.exponentialRampToValueAtTime(41.2, now + 0.37);
+
+    const shaper = ctx.createWaveShaper();
+    shaper.curve = crunchCurve;
+    shaper.oversample = '2x';
+
+    const voidLp = ctx.createBiquadFilter();
+    voidLp.type = 'lowpass';
+    voidLp.frequency.setValueAtTime(safeFreq(1850), now);
+    voidLp.frequency.exponentialRampToValueAtTime(safeFreq(95), now + 0.36);
+    voidLp.Q.setValueAtTime(5.2, now);
+
+    const voidEnv = ctx.createGain();
+    voidEnv.gain.setValueAtTime(EPS_GAIN, now);
+    voidEnv.gain.linearRampToValueAtTime(0.22, now + 0.01);
+    voidEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.39);
+
+    const sub = ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(112, now);
+    sub.frequency.exponentialRampToValueAtTime(30, now + 0.40);
+    const subEnv = ctx.createGain();
+    subEnv.gain.setValueAtTime(EPS_GAIN, now);
+    subEnv.gain.linearRampToValueAtTime(0.23, now + 0.008);
+    subEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.42);
+
+    sliceNoise.connect(sliceHp);
+    sliceHp.connect(sliceEnv);
+    sliceEnv.connect(stage.input);
+
+    sliceTone.connect(sliceToneEnv);
+    sliceToneEnv.connect(stage.input);
+
+    sawA.connect(shaper);
+    sawB.connect(shaper);
+    shaper.connect(voidLp);
+    voidLp.connect(voidEnv);
+    voidEnv.connect(stage.input);
+
+    sub.connect(subEnv);
+    subEnv.connect(stage.input);
+
+    sliceNoise.start(now);
+    sliceTone.start(now);
+    sawA.start(now);
+    sawB.start(now);
+    sub.start(now);
+    sliceNoise.stop(now + 0.11);
+    sliceTone.stop(now + 0.09);
+    sawA.stop(now + 0.40);
+    sawB.stop(now + 0.40);
+    sub.stop(now + 0.43);
+
+    registerVoiceCleanup(sub, [
+      ...stage.nodes,
+      sliceNoise, sliceHp, sliceEnv, sliceTone, sliceToneEnv,
+      sawA, sawB, shaper, voidLp, voidEnv, sub, subEnv,
+    ]);
+  }
+
+  function playAnomalyResolve(ev, sim) {
+    const now = ctx.currentTime;
+    const stage = createVoiceStage(ev?.x);
+    const profile = resolveBiomeProfile(sim, ev);
+    const rootHz = 293.66 * profile.scaleRatio;
+
+    // Mysterious dual-detuned harmonic beating pulse
+    const oscA = ctx.createOscillator();
+    oscA.type = 'sine';
+    oscA.frequency.setValueAtTime(safeFreq(rootHz), now);
+    oscA.detune.setValueAtTime(-12, now);
+
+    const oscB = ctx.createOscillator();
+    oscB.type = 'triangle';
+    oscB.frequency.setValueAtTime(safeFreq(rootHz * 1.498307), now); // Perfect 5th
+    oscB.detune.setValueAtTime(12, now);
+
+    const oscC = ctx.createOscillator();
+    oscC.type = 'sine';
+    oscC.frequency.setValueAtTime(safeFreq(rootHz * 2.244924), now); // Ethereal major 9th
+    oscC.detune.setValueAtTime(-6, now);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(safeFreq(360), now);
+    filter.frequency.exponentialRampToValueAtTime(safeFreq(1850), now + 0.18);
+    filter.frequency.exponentialRampToValueAtTime(safeFreq(460), now + 0.72);
+    filter.Q.setValueAtTime(3.4, now);
+
+    const pulseEnv = ctx.createGain();
+    pulseEnv.gain.setValueAtTime(EPS_GAIN, now);
+    pulseEnv.gain.linearRampToValueAtTime(0.18, now + 0.075);
+    pulseEnv.gain.exponentialRampToValueAtTime(0.085, now + 0.36);
+    pulseEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.72);
+
+    const mixC = ctx.createGain();
+    mixC.gain.setValueAtTime(0.35, now);
+
+    // Subtle cosmic sub anchor
+    const sub = ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(safeFreq(rootHz * 0.25), now);
+    const subEnv = ctx.createGain();
+    subEnv.gain.setValueAtTime(EPS_GAIN, now);
+    subEnv.gain.linearRampToValueAtTime(0.16, now + 0.06);
+    subEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.69);
+
+    oscA.connect(filter);
+    oscB.connect(filter);
+    oscC.connect(mixC);
+    mixC.connect(filter);
+    filter.connect(pulseEnv);
+    pulseEnv.connect(stage.input);
+
+    sub.connect(subEnv);
+    subEnv.connect(stage.input);
+
+    oscA.start(now);
+    oscB.start(now);
+    oscC.start(now);
+    sub.start(now);
+    oscA.stop(now + 0.74);
+    oscB.stop(now + 0.72);
+    oscC.stop(now + 0.64);
+    sub.stop(now + 0.72);
+
+    registerVoiceCleanup(oscA, [
+      ...stage.nodes,
+      oscA, oscB, oscC, mixC, filter, pulseEnv, sub, subEnv,
+    ]);
+  }
+
+  function playBiomeShift(ev, sim) {
+    const now = ctx.currentTime;
+    const profile = resolveBiomeProfile(sim, ev);
+    const nodes = [];
+
+    // Wide cosmic sub-swell into the new biome's tonal root
+    const sub = ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(safeFreq(profile.subHz * 1.45), now);
+    sub.frequency.exponentialRampToValueAtTime(safeFreq(profile.subHz * 2.0), now + 0.45);
+    sub.frequency.exponentialRampToValueAtTime(safeFreq(profile.subHz), now + 0.94);
+
+    const subEnv = ctx.createGain();
+    subEnv.gain.setValueAtTime(EPS_GAIN, now);
+    subEnv.gain.linearRampToValueAtTime(0.24, now + 0.24);
+    subEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.94);
+
+    sub.connect(subEnv);
+    subEnv.connect(sfxBusGain);
+    sub.start(now);
+    sub.stop(now + 0.96);
+    nodes.push(sub, subEnv);
+
+    // Wide nebula dark-noise atmospheric swell
+    const wash = ctx.createBufferSource();
+    wash.buffer = darkNoiseBuffer;
+    const washBp = ctx.createBiquadFilter();
+    washBp.type = 'bandpass';
+    washBp.frequency.setValueAtTime(safeFreq(170), now);
+    washBp.frequency.exponentialRampToValueAtTime(safeFreq(1450), now + 0.36);
+    washBp.frequency.exponentialRampToValueAtTime(safeFreq(280), now + 0.96);
+    washBp.Q.setValueAtTime(1.6, now);
+
+    const washEnv = ctx.createGain();
+    washEnv.gain.setValueAtTime(EPS_GAIN, now);
+    washEnv.gain.linearRampToValueAtTime(0.18, now + 0.22);
+    washEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.98);
+
+    wash.connect(washBp);
+    washBp.connect(washEnv);
+    washEnv.connect(sfxBusGain);
+    wash.start(now);
+    wash.stop(now + 1.0);
+    nodes.push(wash, washBp, washEnv);
+
+    // Ethereal cosmic chime triad locked to the destination biome's key
+    const chimeRoot = 293.66 * profile.scaleRatio;
+    const chimeNotes = [chimeRoot, chimeRoot * 1.498307, chimeRoot * 2.244924];
+    let lastChime = wash;
+    for (let i = 0; i < chimeNotes.length; i++) {
+      const t0 = now + 0.18 + i * 0.11;
+      const hz = safeFreq(chimeNotes[i]);
+
+      const chime = ctx.createOscillator();
+      chime.type = 'sine';
+      chime.frequency.setValueAtTime(hz, t0);
+
+      const ov = ctx.createOscillator();
+      ov.type = 'triangle';
+      ov.frequency.setValueAtTime(safeFreq(hz * 2.0), t0);
+
+      const cEnv = ctx.createGain();
+      cEnv.gain.setValueAtTime(EPS_GAIN, t0);
+      cEnv.gain.linearRampToValueAtTime(0.088 - i * 0.01, t0 + 0.025);
+      cEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, t0 + 0.66);
+
+      const ovGain = ctx.createGain();
+      ovGain.gain.setValueAtTime(0.22, t0);
+
+      chime.connect(cEnv);
+      ov.connect(ovGain);
+      ovGain.connect(cEnv);
+      cEnv.connect(sfxBusGain);
+
+      chime.start(t0);
+      ov.start(t0);
+      chime.stop(t0 + 0.68);
+      ov.stop(t0 + 0.46);
+
+      nodes.push(chime, ov, ovGain, cEnv);
+      lastChime = chime;
+    }
+
+    registerVoiceCleanup(lastChime, nodes);
+  }
+
+  function playBossBlink(ev) {
+    const now = ctx.currentTime;
+    const stage = createVoiceStage(ev?.x);
+
+    // Phase-out quantum whip (sharp up-chirp then implosive drop)
+    const whip = ctx.createOscillator();
+    whip.type = 'sine';
+    whip.frequency.setValueAtTime(safeFreq(260), now);
+    whip.frequency.exponentialRampToValueAtTime(safeFreq(2450), now + 0.052);
+    whip.frequency.exponentialRampToValueAtTime(safeFreq(92), now + 0.19);
+
+    const whipEnv = ctx.createGain();
+    whipEnv.gain.setValueAtTime(EPS_GAIN, now);
+    whipEnv.gain.linearRampToValueAtTime(0.21, now + 0.008);
+    whipEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.195);
+
+    // FM quantum snap harmonic
+    const carrier = ctx.createOscillator();
+    carrier.type = 'triangle';
+    carrier.frequency.setValueAtTime(safeFreq(1380), now);
+    carrier.frequency.exponentialRampToValueAtTime(safeFreq(410), now + 0.23);
+
+    const mod = ctx.createOscillator();
+    mod.type = 'square';
+    mod.frequency.setValueAtTime(280, now);
+    const modGain = ctx.createGain();
+    modGain.gain.setValueAtTime(420, now);
+    modGain.gain.exponentialRampToValueAtTime(28, now + 0.22);
+    mod.connect(modGain);
+    modGain.connect(carrier.frequency);
+
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(safeFreq(2200), now);
+    bp.Q.setValueAtTime(3.0, now);
+
+    const carEnv = ctx.createGain();
+    carEnv.gain.setValueAtTime(EPS_GAIN, now);
+    carEnv.gain.linearRampToValueAtTime(0.15, now + 0.006);
+    carEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.24);
+
+    // High-passed noise phase crack at apex
+    const crack = ctx.createBufferSource();
+    crack.buffer = whiteNoiseBuffer;
+    const hp = ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.setValueAtTime(safeFreq(3200), now);
+    const crackEnv = ctx.createGain();
+    crackEnv.gain.setValueAtTime(EPS_GAIN, now + 0.045);
+    crackEnv.gain.linearRampToValueAtTime(0.13, now + 0.052);
+    crackEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.105);
+
+    whip.connect(whipEnv);
+    whipEnv.connect(stage.input);
+
+    carrier.connect(bp);
+    bp.connect(carEnv);
+    carEnv.connect(stage.input);
+
+    crack.connect(hp);
+    hp.connect(crackEnv);
+    crackEnv.connect(stage.input);
+
+    whip.start(now);
+    carrier.start(now);
+    mod.start(now);
+    crack.start(now + 0.045);
+    whip.stop(now + 0.20);
+    carrier.stop(now + 0.25);
+    mod.stop(now + 0.24);
+    crack.stop(now + 0.11);
+
+    registerVoiceCleanup(carrier, [
+      ...stage.nodes,
+      whip, whipEnv, carrier, mod, modGain, bp, carEnv, crack, hp, crackEnv,
+    ]);
+  }
+
+  function playLoreUnlock(ev, sim) {
+    const now = ctx.currentTime;
+    const profile = resolveBiomeProfile(sim, ev);
+    const nodes = [];
+    const baseHz = 1174.66 * profile.scaleRatio;
+    const notes = [baseHz, baseHz * 1.498307]; // Subtle clean perfect-5th telemetry ping
+
+    let lastOsc = null;
+    for (let i = 0; i < notes.length; i++) {
+      const t0 = now + i * 0.065;
+      const hz = safeFreq(notes[i]);
+
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(hz, t0);
+
+      const glint = ctx.createOscillator();
+      glint.type = 'sine';
+      glint.frequency.setValueAtTime(safeFreq(hz * 2.0), t0);
+
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(EPS_GAIN, t0);
+      env.gain.linearRampToValueAtTime(i === 0 ? 0.055 : 0.048, t0 + 0.005);
+      env.gain.exponentialRampToValueAtTime(EPS_GAIN, t0 + 0.24);
+
+      const glintEnv = ctx.createGain();
+      glintEnv.gain.setValueAtTime(EPS_GAIN, t0);
+      glintEnv.gain.linearRampToValueAtTime(0.015, t0 + 0.003);
+      glintEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, t0 + 0.075);
+
+      osc.connect(env);
+      env.connect(sfxBusGain);
+      glint.connect(glintEnv);
+      glintEnv.connect(sfxBusGain);
+
+      osc.start(t0);
+      glint.start(t0);
+      osc.stop(t0 + 0.25);
+      glint.stop(t0 + 0.08);
+
+      nodes.push(osc, glint, env, glintEnv);
+      lastOsc = osc;
+    }
+
+    if (lastOsc) {
+      registerVoiceCleanup(lastOsc, nodes);
+    }
+  }
+
+  function playSolarFlare(ev) {
+    const now = ctx.currentTime;
+    const stage = createVoiceStage(ev?.x);
+
+    // Primary roaring coronal dark-noise layer with resonant sweep & soft saturation
+    const dark = ctx.createBufferSource();
+    dark.buffer = darkNoiseBuffer;
+
+    const shaper = ctx.createWaveShaper();
+    shaper.curve = crunchCurve;
+    shaper.oversample = '2x';
+
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(safeFreq(240), now);
+    bp.frequency.exponentialRampToValueAtTime(safeFreq(1950), now + 0.24);
+    bp.frequency.exponentialRampToValueAtTime(safeFreq(310), now + 0.84);
+    bp.Q.setValueAtTime(2.5, now);
+
+    const darkEnv = ctx.createGain();
+    darkEnv.gain.setValueAtTime(EPS_GAIN, now);
+    darkEnv.gain.linearRampToValueAtTime(0.25, now + 0.09);
+    darkEnv.gain.exponentialRampToValueAtTime(0.14, now + 0.44);
+    darkEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.86);
+
+    // Sizzling high-energy white-noise plasma hiss
+    const white = ctx.createBufferSource();
+    white.buffer = whiteNoiseBuffer;
+    const hissBp = ctx.createBiquadFilter();
+    hissBp.type = 'bandpass';
+    hissBp.frequency.setValueAtTime(safeFreq(1400), now);
+    hissBp.frequency.exponentialRampToValueAtTime(safeFreq(3800), now + 0.22);
+    hissBp.frequency.exponentialRampToValueAtTime(safeFreq(900), now + 0.70);
+    hissBp.Q.setValueAtTime(1.8, now);
+
+    const hissEnv = ctx.createGain();
+    hissEnv.gain.setValueAtTime(EPS_GAIN, now);
+    hissEnv.gain.linearRampToValueAtTime(0.11, now + 0.08);
+    hissEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.70);
+
+    // Low-end plasma rumble weight
+    const rumble = ctx.createOscillator();
+    rumble.type = 'sawtooth';
+    rumble.frequency.setValueAtTime(82.41, now);
+    rumble.frequency.exponentialRampToValueAtTime(44.0, now + 0.80);
+
+    const rumbleLp = ctx.createBiquadFilter();
+    rumbleLp.type = 'lowpass';
+    rumbleLp.frequency.setValueAtTime(safeFreq(440), now);
+    rumbleLp.frequency.exponentialRampToValueAtTime(safeFreq(140), now + 0.80);
+    rumbleLp.Q.setValueAtTime(1.9, now);
+
+    const rumbleEnv = ctx.createGain();
+    rumbleEnv.gain.setValueAtTime(EPS_GAIN, now);
+    rumbleEnv.gain.linearRampToValueAtTime(0.16, now + 0.07);
+    rumbleEnv.gain.exponentialRampToValueAtTime(EPS_GAIN, now + 0.80);
+
+    dark.connect(shaper);
+    shaper.connect(bp);
+    bp.connect(darkEnv);
+    darkEnv.connect(stage.input);
+
+    white.connect(hissBp);
+    hissBp.connect(hissEnv);
+    hissEnv.connect(stage.input);
+
+    rumble.connect(rumbleLp);
+    rumbleLp.connect(rumbleEnv);
+    rumbleEnv.connect(stage.input);
+
+    dark.start(now);
+    white.start(now);
+    rumble.start(now);
+    dark.stop(now + 0.88);
+    white.stop(now + 0.72);
+    rumble.stop(now + 0.82);
+
+    registerVoiceCleanup(dark, [
+      ...stage.nodes,
+      dark, shaper, bp, darkEnv, white, hissBp, hissEnv, rumble, rumbleLp, rumbleEnv,
+    ]);
+  }
+
+  // ---------------------------------------------------------------------------
   // Public Engine API
   // ---------------------------------------------------------------------------
 
@@ -1313,6 +2098,39 @@ export function createAudioEngine() {
     }
     applyMasterGainSmooth(0.02);
     return true;
+  }
+
+  /**
+   * Returns a MediaStream tapped directly from the master DynamicsCompressorNode
+   * via MediaStreamAudioDestinationNode for zero-driver Broadcast Mode capture
+   * (Chrome MediaRecorder -> ffmpeg -> YouTube/Twitch RTMP).
+   * Safely returns null when unavailable (headless/Node/unsupported/disposed).
+   */
+  function getMediaStream() {
+    if (disposed) return null;
+    if (!ctx) {
+      if (!buildAudioGraph()) return null;
+      if (!suspended && ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        try {
+          safeCallPromise(ctx.resume());
+        } catch {
+          // Autoplay restriction — will retry on next user gesture.
+        }
+      }
+    }
+    if (!ctx || !compressor || typeof ctx.createMediaStreamDestination !== 'function') {
+      return null;
+    }
+    if (!mediaStreamDest) {
+      try {
+        mediaStreamDest = ctx.createMediaStreamDestination();
+        compressor.connect(mediaStreamDest);
+      } catch {
+        mediaStreamDest = null;
+        return null;
+      }
+    }
+    return mediaStreamDest?.stream ?? null;
   }
 
   function setMuted(bool) {
@@ -1360,18 +2178,70 @@ export function createAudioEngine() {
         droneBossGain.gain.setTargetAtTime(0, now, 0.06);
         lastBossMix = 0;
       }
+      if (lastTensionMix > EPS_GAIN && droneTensionGain) {
+        droneTensionGain.gain.setTargetAtTime(0, now, 0.06);
+        lastTensionMix = 0;
+      }
       return;
     }
 
     const isDraft = status === 'upgrade_draft';
+    const isAnomaly = status === 'anomaly_event';
+    const isCalm = isDraft || isAnomaly;
     const wave = Math.max(1, Number(sim?.wave) || 1);
     const enemyCount = Array.isArray(sim?.enemies) ? sim.enemies.length : 0;
     const bulletCount = Array.isArray(sim?.bullets) ? sim.bullets.length : 0;
     const hasBoss = Boolean(sim?.boss);
     const bossPhase = hasBoss ? clamp(Number(sim.boss.phase) || 1, 1, 3) : 0;
 
+    // Resolve biome profile (0..4) & Loop II+ ascension escalation
+    const biomeIdx = Number.isFinite(Number(sim?.biomeIndex))
+      ? normalizeBiomeIndex(sim.biomeIndex)
+      : activeBiomeIndex;
+    activeBiomeIndex = biomeIdx;
+    const profile = BIOME_DRONE_PROFILES[biomeIdx];
+
+    const rawLoop = Number(sim?.loopCount);
+    const loopCount = Number.isFinite(rawLoop) && rawLoop >= 1 ? Math.floor(rawLoop) : 1;
+    const loopIntensity = clamp((loopCount - 1) * 0.35, 0, 1);
+
+    // Smoothly glide drone oscillators to active biome root & tension harmonic
+    const targetSubHz = safeFreq(profile.subHz);
+    const targetMainHz = safeFreq(profile.mainHz);
+    const targetFifthHz = safeFreq(profile.fifthHz);
+    const targetBossHz = safeFreq(profile.bossHz);
+    const tensionMultiplier =
+      hasBoss && (bossPhase >= 3 || loopCount >= 2)
+        ? 1.498307 // Ascending 5th harmonic overclock tension
+        : hasBoss && bossPhase === 2
+          ? 1.189207 // Minor 3rd dark boss tension
+          : 1.0;
+    const targetTensionHz = safeFreq(profile.tensionHz * tensionMultiplier);
+
+    if (droneSubOsc && Math.abs(targetSubHz - lastDroneSubHz) > 0.05) {
+      droneSubOsc.frequency.setTargetAtTime(targetSubHz, now, 0.32);
+      lastDroneSubHz = targetSubHz;
+    }
+    if (droneMainOsc && Math.abs(targetMainHz - lastDroneMainHz) > 0.05) {
+      droneMainOsc.frequency.setTargetAtTime(targetMainHz, now, 0.32);
+      lastDroneMainHz = targetMainHz;
+    }
+    if (droneFifthOsc && Math.abs(targetFifthHz - lastDroneFifthHz) > 0.05) {
+      droneFifthOsc.frequency.setTargetAtTime(targetFifthHz, now, 0.32);
+      lastDroneFifthHz = targetFifthHz;
+    }
+    if (droneBossOsc && Math.abs(targetBossHz - lastDroneBossHz) > 0.05) {
+      droneBossOsc.frequency.setTargetAtTime(targetBossHz, now, 0.28);
+      lastDroneBossHz = targetBossHz;
+    }
+    if (droneTensionOsc && Math.abs(targetTensionHz - lastDroneTensionHz) > 0.05) {
+      droneTensionOsc.frequency.setTargetAtTime(targetTensionHz, now, 0.32);
+      lastDroneTensionHz = targetTensionHz;
+    }
+
     const intensity = clamp(
       (wave - 1) * 0.075 +
+        loopIntensity * 0.22 +
         Math.min(enemyCount / 16, 0.36) +
         Math.min(bulletCount / 180, 0.34) +
         (hasBoss ? 0.24 + (bossPhase - 1) * 0.1 : 0),
@@ -1379,17 +2249,52 @@ export function createAudioEngine() {
       1,
     );
 
-    const targetDroneGain = isDraft ? 0.042 : 0.062 + intensity * 0.052;
+    const targetDroneGain = isCalm ? 0.044 : 0.062 + intensity * 0.052 + loopIntensity * 0.012;
     const targetCutoff = safeFreq(
-      isDraft ? 155 : 155 + intensity * 300 + (hasBoss ? 115 + (bossPhase - 1) * 45 : 0),
+      isCalm
+        ? 155 + (isAnomaly ? 28 : 0) + profile.cutoffOffset * 0.4
+        : 155 +
+            profile.cutoffOffset +
+            intensity * 300 +
+            loopIntensity * 65 +
+            (hasBoss ? 115 + (bossPhase - 1) * 45 : 0),
     );
-    const targetQ = isDraft ? 1.2 : 1.6 + intensity * 2.1 + (hasBoss ? 1.3 : 0);
+    const targetQ = clamp(
+      isCalm
+        ? isAnomaly
+          ? 2.2
+          : 1.2
+        : 1.6 + profile.qOffset + intensity * 2.1 + loopIntensity * 0.55 + (hasBoss ? 1.3 : 0),
+      0.8,
+      9.0,
+    );
 
-    const baseRate = isDraft ? 0.65 : 1.65 + intensity * 1.45 + (hasBoss ? 0.22 * bossPhase : 0);
+    const baseRate = isCalm
+      ? isAnomaly
+        ? 0.52
+        : 0.65
+      : Math.max(
+          0.5,
+          1.65 + profile.lfoRateOffset + intensity * 1.45 + loopIntensity * 0.38 + (hasBoss ? 0.22 * bossPhase : 0),
+        );
     const targetLfoRate = chronoActive ? baseRate * 0.38 : baseRate;
-    const targetLfoFilterDepth = isDraft ? 24 : 58 + intensity * 185 + (hasBoss ? 70 : 0);
-    const targetLfoAmpDepth = isDraft ? 0.08 : 0.16 + intensity * 0.18;
-    const targetBossMix = hasBoss && !isDraft ? 0.28 + (bossPhase - 1) * 0.09 : 0;
+    const targetLfoFilterDepth = isCalm
+      ? isAnomaly
+        ? 36
+        : 24
+      : 58 + intensity * 185 + loopIntensity * 40 + (hasBoss ? 70 : 0);
+    const targetLfoAmpDepth = isCalm ? 0.08 : 0.16 + intensity * 0.18;
+    const targetBossMix =
+      hasBoss && !isCalm ? 0.28 + (bossPhase - 1) * 0.09 + loopIntensity * 0.08 : 0;
+    const targetTensionMix = isCalm
+      ? loopCount >= 2 || isAnomaly
+        ? 0.035
+        : 0
+      : hasBoss
+        ? 0.06 + (bossPhase - 1) * 0.05 + loopIntensity * 0.12
+        : loopCount >= 2
+          ? 0.08 + loopIntensity * 0.12
+          : 0;
 
     if (Math.abs(targetDroneGain - lastDroneGain) > 0.002) {
       droneBusGain.gain.setTargetAtTime(targetDroneGain, now, 0.14);
@@ -1419,6 +2324,10 @@ export function createAudioEngine() {
       droneBossGain.gain.setTargetAtTime(targetBossMix, now, 0.2);
       lastBossMix = targetBossMix;
     }
+    if (droneTensionGain && Math.abs(targetTensionMix - lastTensionMix) > 0.008) {
+      droneTensionGain.gain.setTargetAtTime(targetTensionMix, now, 0.22);
+      lastTensionMix = targetTensionMix;
+    }
   }
 
   function processEvents(events, sim) {
@@ -1430,6 +2339,10 @@ export function createAudioEngine() {
       applyChronoFilter(Boolean(sim.player.chronoActive), false);
     }
 
+    if (sim && Number.isFinite(Number(sim.biomeIndex))) {
+      activeBiomeIndex = normalizeBiomeIndex(sim.biomeIndex);
+    }
+
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
       if (!ev || typeof ev.type !== 'string') continue;
@@ -1439,6 +2352,8 @@ export function createAudioEngine() {
         applyChronoFilter(true, false);
       } else if (type === 'chrono_end') {
         applyChronoFilter(false, false);
+      } else if (type === 'biome_shift' && Number.isFinite(Number(ev.biomeIndex))) {
+        activeBiomeIndex = normalizeBiomeIndex(ev.biomeIndex);
       }
 
       if (!canTriggerSfx(type)) continue;
@@ -1460,13 +2375,13 @@ export function createAudioEngine() {
           playEnemyHit(ev);
           break;
         case 'enemy_kill':
-          playEnemyKill(ev);
+          playEnemyKill(ev, sim);
           break;
         case 'boss_spawn':
-          playBossHorn(ev, false);
+          playBossHorn(ev, false, sim);
           break;
         case 'boss_phase':
-          playBossHorn(ev, true);
+          playBossHorn(ev, true, sim);
           break;
         case 'boss_pylon_break':
           playBossPylonBreak(ev);
@@ -1474,14 +2389,38 @@ export function createAudioEngine() {
         case 'boss_kill':
           playBossKill(ev);
           break;
+        case 'boss_blink':
+          playBossBlink(ev);
+          break;
         case 'shard_pickup':
-          playShardPickup(ev);
+          playShardPickup(ev, sim);
           break;
         case 'wave_clear':
           playUpliftingTriad(ev, false);
           break;
         case 'upgrade_pick':
           playUpliftingTriad(ev, true);
+          break;
+        case 'upgrade_reroll':
+          playUpgradeReroll(ev, sim);
+          break;
+        case 'upgrade_banish':
+          playUpgradeBanish(ev);
+          break;
+        case 'synergy_unlock':
+          playSynergyUnlock(ev, sim);
+          break;
+        case 'anomaly_resolve':
+          playAnomalyResolve(ev, sim);
+          break;
+        case 'biome_shift':
+          playBiomeShift(ev, sim);
+          break;
+        case 'lore_unlock':
+          playLoreUnlock(ev, sim);
+          break;
+        case 'solar_flare':
+          playSolarFlare(ev);
           break;
         case 'laser_fire':
           playLaserFire(ev);
@@ -1496,7 +2435,7 @@ export function createAudioEngine() {
           playWellSpawn(ev);
           break;
         case 'wave_start':
-          playWaveStart();
+          playWaveStart(sim);
           break;
         case 'upgrade_offer':
           playUpgradeOffer();
@@ -1550,6 +2489,7 @@ export function createAudioEngine() {
     safeStop(droneMainOsc);
     safeStop(droneFifthOsc);
     safeStop(droneBossOsc);
+    safeStop(droneTensionOsc);
     safeStop(droneLfo);
 
     for (let i = 0; i < droneAuxNodes.length; i++) {
@@ -1557,11 +2497,26 @@ export function createAudioEngine() {
     }
     droneAuxNodes = [];
 
+    if (mediaStreamDest && mediaStreamDest.stream && typeof mediaStreamDest.stream.getTracks === 'function') {
+      try {
+        const tracks = mediaStreamDest.stream.getTracks();
+        for (let i = 0; i < tracks.length; i++) {
+          if (tracks[i] && typeof tracks[i].stop === 'function') {
+            tracks[i].stop();
+          }
+        }
+      } catch {
+        // Ignore track stop errors.
+      }
+    }
+
     safeDisconnect(droneSubOsc);
     safeDisconnect(droneMainOsc);
     safeDisconnect(droneFifthOsc);
     safeDisconnect(droneBossOsc);
     safeDisconnect(droneBossGain);
+    safeDisconnect(droneTensionOsc);
+    safeDisconnect(droneTensionGain);
     safeDisconnect(droneLfo);
     safeDisconnect(lfoFilterDepth);
     safeDisconnect(lfoAmpDepth);
@@ -1572,6 +2527,7 @@ export function createAudioEngine() {
     safeDisconnect(masterGain);
     safeDisconnect(masterFilter);
     safeDisconnect(compressor);
+    safeDisconnect(mediaStreamDest);
 
     if (ctx && typeof ctx.close === 'function') {
       try {
@@ -1585,6 +2541,7 @@ export function createAudioEngine() {
     masterGain = null;
     masterFilter = null;
     compressor = null;
+    mediaStreamDest = null;
     sfxBusGain = null;
     droneBusGain = null;
     droneSubOsc = null;
@@ -1592,6 +2549,8 @@ export function createAudioEngine() {
     droneFifthOsc = null;
     droneBossOsc = null;
     droneBossGain = null;
+    droneTensionOsc = null;
+    droneTensionGain = null;
     droneFilter = null;
     dronePulseGain = null;
     droneLfo = null;
@@ -1601,11 +2560,15 @@ export function createAudioEngine() {
     darkNoiseBuffer = null;
     crunchCurve = null;
     activeVoices = 0;
+    lastBossMix = 0;
+    lastTensionMix = 0;
+    activeBiomeIndex = 0;
     lastPlayedMs.clear();
   }
 
   return {
     unlock,
+    getMediaStream,
     setMuted,
     setVolume,
     isMuted,

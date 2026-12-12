@@ -3,15 +3,24 @@ import assert from 'node:assert/strict';
 
 import { ARENA_W, ARENA_H, INPUT_BITS } from '../src/engine/constants.js';
 import { createEnemy, createBullet, createGravityWell } from '../src/engine/entities.js';
-import { createSimulation, stepSimulation, chooseUpgrade } from '../src/engine/simulation.js';
+import {
+  createSimulation,
+  stepSimulation,
+  chooseUpgrade,
+  chooseAnomaly,
+} from '../src/engine/simulation.js';
+import { createAIPilot, computeAIInput } from '../src/engine/aiPilot.js';
 
-const ENEMY_KINDS = ['swarm', 'sniper', 'weaver', 'fractal', 'juggernaut'];
+const ENEMY_KINDS = ['swarm', 'sniper', 'weaver', 'fractal', 'juggernaut', 'lancer', 'prism', 'leech'];
 
 /**
  * Ensures the live simulation sustains >= targetEntities active entities
  * (bullets + enemies + gravity wells) without dying or pausing in draft.
  */
 function maintainHighEntityLoad(sim, targetEntities = 1240) {
+  if (sim.status === 'anomaly_event') {
+    chooseAnomaly(sim, 0);
+  }
   if (sim.status === 'upgrade_draft') {
     chooseUpgrade(sim, 0);
   }
@@ -149,5 +158,41 @@ describe('Headless Performance Stress Benchmark (>= 1,200 entities x 1,200 ticks
     );
     assert.ok(meanMs < 8, `expected mean_ms < 8 ms/tick, got ${meanMs.toFixed(4)} ms`);
     assert.ok(p95Ms < 12, `expected p95_ms < 12 ms/tick, got ${p95Ms.toFixed(4)} ms`);
+  });
+
+  it('keeps 60 Hz deterministic AI Pilot (computeAIInput) well below 2 ms/tick under heavy bullet-hell load', () => {
+    const sim = createSimulation({ seed: 24680, difficulty: 'hardcore', mode: 'arcade' });
+    const pilot = createAIPilot({ posture: 'AGGRESSIVE', personality: 'TRYHARD' });
+    const events = [];
+
+    // Warmup under heavy 400-entity load
+    for (let w = 0; w < 30; w += 1) {
+      maintainHighEntityLoad(sim, 420);
+      const ai = computeAIInput(sim, pilot);
+      events.length = 0;
+      stepSimulation(sim, ai, events);
+    }
+
+    const SAMPLES = 300;
+    const aiTimings = new Float64Array(SAMPLES);
+    for (let t = 0; t < SAMPLES; t += 1) {
+      maintainHighEntityLoad(sim, 420);
+      const t0 = performance.now();
+      const ai = computeAIInput(sim, pilot);
+      aiTimings[t] = performance.now() - t0;
+
+      assert.ok(Number.isInteger(ai.buttons) && ai.buttons >= 0 && ai.buttons <= 0x7f);
+      assert.ok(Number.isInteger(ai.aimByte) && ai.aimByte >= 0 && ai.aimByte <= 255);
+      assert.ok(Number.isFinite(ai.telemetry.dangerLevel));
+
+      events.length = 0;
+      stepSimulation(sim, ai, events);
+    }
+
+    const sorted = Array.from(aiTimings).sort((a, b) => a - b);
+    const meanMs = sorted.reduce((acc, v) => acc + v, 0) / SAMPLES;
+    const p95Ms = percentile(sorted, 95);
+    assert.ok(meanMs < 2.0, `expected AI computeAIInput mean < 2.0 ms/tick, got ${meanMs.toFixed(4)} ms`);
+    assert.ok(p95Ms < 4.0, `expected AI computeAIInput p95 < 4.0 ms/tick, got ${p95Ms.toFixed(4)} ms`);
   });
 });

@@ -21,7 +21,10 @@ import {
   DIFFICULTIES,
   INPUT_BITS,
   REPLAY_VERSION,
+  REPLAY_VERSION_V1,
   SPATIAL_CELL_SIZE,
+  AI_POSTURES,
+  DRAFT_ACTION_KINDS,
 } from '../src/engine/constants.js';
 
 import {
@@ -68,8 +71,22 @@ describe('Engine Constants Contract', () => {
     assert.equal(CHRONO_DRAIN_PER_SEC, 34);
     assert.equal(CHRONO_GRAZE_GAIN, 9);
     assert.equal(CHRONO_KILL_GAIN, 6);
-    assert.equal(REPLAY_VERSION, 1);
+    assert.equal(REPLAY_VERSION, 2);
+    assert.equal(REPLAY_VERSION_V1, 1);
     assert.equal(SPATIAL_CELL_SIZE, 64);
+
+    assert.deepEqual(AI_POSTURES, {
+      AGGRESSIVE: 'AGGRESSIVE',
+      GRAZE_FARM: 'GRAZE_FARM',
+      SURVIVE: 'SURVIVE',
+      BOSS_BURST: 'BOSS_BURST',
+    });
+    assert.deepEqual(DRAFT_ACTION_KINDS, {
+      PICK: 0,
+      REROLL: 1,
+      BANISH: 2,
+      ANOMALY: 3,
+    });
 
     assert.equal(DIFFICULTIES.standard.hp, 5);
     assert.equal(DIFFICULTIES.hardcore.hp, 3);
@@ -207,6 +224,22 @@ describe('PRNG (Mulberry32) & FNV-1a Hashing', () => {
     assert.notEqual(h1, hTick);
     assert.notEqual(h1, hScore);
     assert.notEqual(h1, hPos);
+
+    // V2 state hash extensions remain sensitive to biome/loop/draft/mutator/anomaly/synergy changes
+    const hBiome = computeStateHash(makeMockSim({ biomeIndex: 3 }));
+    const hLoop = computeStateHash(makeMockSim({ loopCount: 2 }));
+    const hRerolls = computeStateHash(makeMockSim({ rerolls: 4 }));
+    const hBanishes = computeStateHash(makeMockSim({ banishes: 1 }));
+    const hMutator = computeStateHash(makeMockSim({ activeMutator: { id: 'hyper_graze' } }));
+    const hAnomaly = computeStateHash(makeMockSim({ pendingAnomaly: { id: 'anom_null_shrine' } }));
+    const hSynergy = computeStateHash(makeMockSim({ activeSynergies: ['syn_prism_annihilator'] }));
+    const hPact = computeStateHash(makeMockSim({ activePacts: ['pact_glass_cannon'] }));
+    const hAsc = computeStateHash(makeMockSim({ ascensionLevel: 3 }));
+
+    for (const hv of [hBiome, hLoop, hRerolls, hBanishes, hMutator, hAnomaly, hSynergy, hPact, hAsc]) {
+      assert.match(hv, /^[0-9a-f]{8}$/);
+      assert.notEqual(hv, h1);
+    }
   });
 });
 

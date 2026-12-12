@@ -9,7 +9,56 @@ import {
 const TWO_PI = Math.PI * 2;
 const HALF_PI = Math.PI * 0.5;
 const FRAME_HIST_LEN = 48;
-const ROMAN_PHASES = ['I', 'II', 'III', 'IV'];
+const ROMAN_NUMERALS = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
+const MONO_FONT = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+
+function toRoman(n) {
+  const v = Math.max(1, n | 0);
+  return v <= ROMAN_NUMERALS.length ? ROMAN_NUMERALS[v - 1] : String(v);
+}
+
+function measureTextWidth(ctx, text, fallbackPxPerChar = 6.6) {
+  if (!text) return 0;
+  if (typeof ctx.measureText === 'function') {
+    const m = ctx.measureText(text);
+    if (m && typeof m.width === 'number' && Number.isFinite(m.width)) {
+      return m.width;
+    }
+  }
+  return text.length * fallbackPxPerChar;
+}
+
+function fitTextToWidth(ctx, text, maxWidth, fallbackPxPerChar = 6.6) {
+  if (!text) return '';
+  if (measureTextWidth(ctx, text, fallbackPxPerChar) <= maxWidth) return text;
+  let out = text;
+  while (out.length > 4 && measureTextWidth(ctx, `${out}…`, fallbackPxPerChar) > maxWidth) {
+    out = out.slice(0, -1);
+  }
+  return `${out.trimEnd()}…`;
+}
+
+function parseHexToRgb(hex, fallback = { r: 56, g: 249, b: 255 }) {
+  if (typeof hex !== 'string') return fallback;
+  let clean = hex.trim();
+  if (clean.startsWith('#')) clean = clean.slice(1);
+  if (clean.length === 3) {
+    clean = clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2];
+  }
+  if (clean.length !== 6) return fallback;
+  const num = parseInt(clean, 16);
+  if (Number.isNaN(num)) return fallback;
+  return {
+    r: (num >> 16) & 255,
+    g: (num >> 8) & 255,
+    b: num & 255,
+  };
+}
+
+function hexAlpha(hex, alpha, fallbackRgb) {
+  const { r, g, b } = parseHexToRgb(hex, fallbackRgb);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
 
 function roundedRectPath(ctx, x, y, w, h, r) {
   ctx.beginPath();
@@ -27,6 +76,20 @@ function roundedRectPath(ctx, x, y, w, h, r) {
   ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
   ctx.lineTo(x, y + rad);
   ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+}
+
+function chamferRectPath(ctx, x, y, w, h, c = 7) {
+  const cut = Math.min(c, w * 0.3, h * 0.45);
+  ctx.beginPath();
+  ctx.moveTo(x + cut, y);
+  ctx.lineTo(x + w - cut, y);
+  ctx.lineTo(x + w, y + cut);
+  ctx.lineTo(x + w, y + h - cut);
+  ctx.lineTo(x + w - cut, y + h);
+  ctx.lineTo(x + cut, y + h);
+  ctx.lineTo(x, y + h - cut);
+  ctx.lineTo(x, y + cut);
   ctx.closePath();
 }
 
@@ -49,9 +112,20 @@ export function createHudState() {
     bannerActive: false,
     bannerTitle: '',
     bannerSubtitle: '',
+    bannerAccent: '#5ef5ff',
     bannerIsBoss: false,
     bannerTimer: 0,
     bannerDuration: 2.6,
+    // Non-blocking Rift Comms Transmission Strip state
+    txActive: false,
+    txSpeakerId: 'VEX-9',
+    txSpeakerColor: '#38f9ff',
+    txTitle: '',
+    txText: '',
+    txAccent: '#38f9ff',
+    txTimer: 0,
+    txDuration: 4.5,
+    lastTxKey: '',
     // Pre-allocated ring buffer for F3 telemetry frame-time graph
     frameHistory: new Float32Array(FRAME_HIST_LEN),
     frameHistCursor: 0,
@@ -77,20 +151,58 @@ export function resetHudState(hudState) {
   hudState.lastTick = -1;
   hudState.bannerActive = false;
   hudState.bannerTimer = 0;
+  hudState.txActive = false;
+  hudState.txTimer = 0;
+  hudState.lastTxKey = '';
 }
 
-function triggerWaveBanner(hudState, waveNum, subtitle, isBoss) {
+function triggerWaveBanner(hudState, waveNum, subtitle, isBoss, sim = null) {
   const numStr = String(waveNum).padStart(2, '0');
+  const loopCount = sim?.loopCount || 1;
+  const biomeAccent = sim?.biome?.accent || (isBoss ? '#ff64c8' : '#5ef5ff');
+  const loopPrefix = loopCount >= 2 ? `LOOP ${toRoman(loopCount)} · ` : '';
+
   hudState.bannerActive = true;
   hudState.bannerIsBoss = Boolean(isBoss);
-  hudState.bannerTitle = isBoss ? `SINGULARITY WAVE ${numStr}` : `SECTOR WAVE ${numStr}`;
-  hudState.bannerSubtitle = subtitle || (isBoss ? 'THE SINGULARITY ARCHITECT APPROACHES' : 'GRAVITATIONAL ANOMALY DETECTED');
+  hudState.bannerAccent = isBoss ? (sim?.boss?.color || biomeAccent) : biomeAccent;
+  hudState.bannerTitle = isBoss
+    ? `${loopPrefix}APEX WAVE ${numStr}`
+    : `${loopPrefix}SECTOR WAVE ${numStr}`;
+  hudState.bannerSubtitle =
+    subtitle ||
+    (isBoss
+      ? (sim?.boss?.name || sim?.biome?.bossName || 'THE SINGULARITY ARCHITECT')
+      : (sim?.biome?.name || 'GRAVITATIONAL ANOMALY DETECTED'));
   hudState.bannerTimer = 0;
   hudState.bannerDuration = isBoss ? 3.2 : 2.5;
 }
 
+function activateTransmission(hudState, tx, dedupeKey) {
+  if (!tx || !tx.text) return;
+  if (dedupeKey && hudState.lastTxKey === dedupeKey) return;
+  hudState.lastTxKey = dedupeKey || `${tx.title || ''}|${tx.text}`;
+
+  const speakerObj = tx.speaker && typeof tx.speaker === 'object' ? tx.speaker : null;
+  const speakerId = speakerObj
+    ? (speakerObj.id || 'VEX-9')
+    : (typeof tx.speaker === 'string' && tx.speaker ? tx.speaker : 'VEX-9');
+  const speakerColor = speakerObj?.color || tx.accent || '#38f9ff';
+
+  const rawSec = typeof tx.ttlTicks === 'number' && tx.ttlTicks > 0 ? tx.ttlTicks / 60 : 4.5;
+  const duration = Math.max(3.8, Math.min(5.2, rawSec));
+
+  hudState.txActive = true;
+  hudState.txSpeakerId = String(speakerId).toUpperCase();
+  hudState.txSpeakerColor = speakerColor;
+  hudState.txTitle = tx.title ? String(tx.title).toUpperCase() : '';
+  hudState.txText = String(tx.text);
+  hudState.txAccent = tx.accent || speakerColor;
+  hudState.txTimer = 0;
+  hudState.txDuration = duration;
+}
+
 /**
- * Updates smooth HUD animations, banners, boss damage trail, and graze/dash pulses.
+ * Updates smooth HUD animations, banners, comms transmissions, boss damage trail, and graze/dash pulses.
  */
 export function updateHudState(hudState, sim, events, dt, perfStats = null) {
   if (!hudState) return;
@@ -134,22 +246,35 @@ export function updateHudState(hudState, sim, events, dt, perfStats = null) {
         const w = typeof ev.value === 'number' ? ev.value : (sim?.wave ?? 1);
         const isBoss = w > 0 && w % 3 === 0;
         const sub = (typeof ev.id === 'string' && ev.id) ? ev.id : (sim?.waveTitle || '');
-        triggerWaveBanner(hudState, w, sub, isBoss);
+        triggerWaveBanner(hudState, w, sub, isBoss, sim);
         hudState.lastWave = w;
       } else if (ev.type === 'boss_spawn') {
         const w = sim?.wave ?? 3;
-        triggerWaveBanner(hudState, w, sim?.boss?.name || 'THE SINGULARITY ARCHITECT', true);
+        const bName = ev.name || sim?.boss?.name || sim?.biome?.bossName || 'THE SINGULARITY ARCHITECT';
+        triggerWaveBanner(hudState, w, bName, true, sim);
         hudState.lastWave = w;
+      } else if (ev.type === 'transmission') {
+        const key = `${sim?.tick ?? 0}|${ev.text || ''}`;
+        activateTransmission(hudState, ev, key);
       }
     }
   }
 
   if (!sim) return;
 
+  // Fallback sync for sim.lastTransmission (e.g., if emitted outside events batch)
+  const lastTx = sim.lastTransmission;
+  if (lastTx && lastTx.text && (lastTx.ttlTicks === undefined || lastTx.ttlTicks > 0)) {
+    const key = `${lastTx.tick ?? sim.tick ?? 0}|${lastTx.text}`;
+    if (hudState.lastTxKey !== key) {
+      activateTransmission(hudState, lastTx, key);
+    }
+  }
+
   // Fallback wave-change detection in case wave_start event occurred on a skipped/init tick
   if (typeof sim.wave === 'number' && sim.wave > 0 && sim.wave !== hudState.lastWave) {
     const isBoss = Boolean(sim.boss) || sim.wave % 3 === 0;
-    triggerWaveBanner(hudState, sim.wave, sim.waveTitle || '', isBoss);
+    triggerWaveBanner(hudState, sim.wave, sim.waveTitle || '', isBoss, sim);
     hudState.lastWave = sim.wave;
   }
 
@@ -158,6 +283,14 @@ export function updateHudState(hudState, sim, events, dt, perfStats = null) {
     hudState.bannerTimer += clampedDt;
     if (hudState.bannerTimer >= hudState.bannerDuration) {
       hudState.bannerActive = false;
+    }
+  }
+
+  // Advance Rift Comms transmission strip timer
+  if (hudState.txActive) {
+    hudState.txTimer += clampedDt;
+    if (hudState.txTimer >= hudState.txDuration) {
+      hudState.txActive = false;
     }
   }
 
@@ -198,7 +331,7 @@ export function updateHudState(hudState, sim, events, dt, perfStats = null) {
 /**
  * Draws diegetic player-space rings directly around the ship:
  * - Pulsing Graze boundary ring (+ Grazing Nova charge pips when owned)
- * - Phase-Dash cooldown arc & Chrono-Shift energy arc
+ * - Phase-Dash cooldown arc, Chrono-Shift energy arc & Aegis Shield charge pips
  */
 export function drawPlayerDiegeticHud(ctx, hudState, sim, reducedMotion = false) {
   const player = sim && sim.player;
@@ -207,7 +340,8 @@ export function drawPlayerDiegeticHud(ctx, hudState, sim, reducedMotion = false)
   const px = player.x;
   const py = player.y;
   const pulse = hudState.grazePulse;
-  const grazeR = PLAYER_GRAZE_RADIUS + (reducedMotion ? 0 : pulse * 4.5);
+  const baseGrazeR = player.grazeRadius > 0 ? player.grazeRadius : PLAYER_GRAZE_RADIUS;
+  const grazeR = baseGrazeR + (reducedMotion ? 0 : pulse * 4.5);
 
   ctx.save();
 
@@ -285,8 +419,9 @@ export function drawPlayerDiegeticHud(ctx, hudState, sim, reducedMotion = false)
   }
 
   // Right hemisphere track (Chrono-Shift energy)
-  const chronoVal = Math.max(0, Math.min(CHRONO_MAX, player.chrono || 0));
-  const chronoRatio = chronoVal / CHRONO_MAX;
+  const chronoMax = player.chronoMax > 0 ? player.chronoMax : CHRONO_MAX;
+  const chronoVal = Math.max(0, Math.min(chronoMax, player.chrono || 0));
+  const chronoRatio = chronoVal / chronoMax;
   const chronoStart = -Math.PI * 0.36;
   const chronoSpan = Math.PI * 0.72;
   ctx.lineWidth = 2.4;
@@ -308,6 +443,28 @@ export function drawPlayerDiegeticHud(ctx, hudState, sim, reducedMotion = false)
     ctx.stroke();
   }
 
+  // 3. Aegis Shield charge diamonds beneath inner diegetic arc
+  const aegisCount = Math.min(6, player.aegisShield | 0);
+  if (aegisCount > 0) {
+    const spacing = 8.5;
+    const startX = px - ((aegisCount - 1) * spacing) * 0.5;
+    const pyBottom = py + arcR + 6.5;
+    ctx.fillStyle = '#8ef8ff';
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 0.9;
+    for (let i = 0; i < aegisCount; i++) {
+      const dx = startX + i * spacing;
+      ctx.beginPath();
+      ctx.moveTo(dx, pyBottom - 3.2);
+      ctx.lineTo(dx + 2.8, pyBottom);
+      ctx.lineTo(dx, pyBottom + 3.2);
+      ctx.lineTo(dx - 2.8, pyBottom);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+  }
+
   ctx.restore();
 }
 
@@ -320,20 +477,25 @@ function ensureGradients(ctx, hudState) {
   const innerR = ARENA_H * 0.42;
   const outerR = Math.hypot(cx, cy);
 
-  const chronoGrad = ctx.createRadialGradient(cx, cy, innerR, cx, cy, outerR);
-  chronoGrad.addColorStop(0, 'rgba(30, 130, 255, 0)');
-  chronoGrad.addColorStop(0.68, 'rgba(40, 165, 255, 0.14)');
-  chronoGrad.addColorStop(1, 'rgba(72, 214, 255, 0.42)');
-  hudState._chronoGrad = chronoGrad;
+  if (typeof ctx.createRadialGradient === 'function') {
+    const chronoGrad = ctx.createRadialGradient(cx, cy, innerR, cx, cy, outerR);
+    chronoGrad.addColorStop(0, 'rgba(30, 130, 255, 0)');
+    chronoGrad.addColorStop(0.68, 'rgba(40, 165, 255, 0.14)');
+    chronoGrad.addColorStop(1, 'rgba(72, 214, 255, 0.42)');
+    hudState._chronoGrad = chronoGrad;
 
-  const damageGrad = ctx.createRadialGradient(cx, cy, innerR * 0.9, cx, cy, outerR);
-  damageGrad.addColorStop(0, 'rgba(255, 42, 92, 0)');
-  damageGrad.addColorStop(0.7, 'rgba(255, 42, 92, 0.12)');
-  damageGrad.addColorStop(1, 'rgba(255, 48, 98, 0.44)');
-  hudState._damageGrad = damageGrad;
+    const damageGrad = ctx.createRadialGradient(cx, cy, innerR * 0.9, cx, cy, outerR);
+    damageGrad.addColorStop(0, 'rgba(255, 42, 92, 0)');
+    damageGrad.addColorStop(0.7, 'rgba(255, 42, 92, 0.12)');
+    damageGrad.addColorStop(1, 'rgba(255, 48, 98, 0.44)');
+    hudState._damageGrad = damageGrad;
+  } else {
+    hudState._chronoGrad = 'rgba(40, 165, 255, 0.16)';
+    hudState._damageGrad = 'rgba(255, 48, 98, 0.20)';
+  }
 }
 
-function drawChronoAndDamageVignette(ctx, hudState, reducedMotion) {
+function drawChronoAndDamageVignette(ctx, hudState, sim, reducedMotion) {
   ensureGradients(ctx, hudState);
 
   // 1. Chrono-Shift Cool-Blue Vignette + Chromatic Border Split
@@ -356,13 +518,14 @@ function drawChronoAndDamageVignette(ctx, hudState, reducedMotion) {
     ctx.strokeRect(3 + split, 3 + split, ARENA_W - 6 - split * 2, ARENA_H - 6 - split * 2);
 
     // Subtle time dilation readout pill at bottom center
+    const ts = sim && typeof sim.timeScale === 'number' && sim.timeScale < 0.95 ? sim.timeScale : 0.35;
     ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = cb * 0.9;
-    ctx.font = '700 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+    ctx.font = `700 11px ${MONO_FONT}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = '#9ef4ff';
-    ctx.fillText('CHRONO-SHIFT ACTIVE  //  0.35× TIME DILATION', ARENA_W * 0.5, ARENA_H - 18);
+    ctx.fillText(`CHRONO-SHIFT ACTIVE  //  ${ts.toFixed(2)}× TIME DILATION`, ARENA_W * 0.5, ARENA_H - 16);
     ctx.restore();
   }
 
@@ -377,30 +540,127 @@ function drawChronoAndDamageVignette(ctx, hudState, reducedMotion) {
   }
 }
 
-function drawBossHealthBar(ctx, hudState, boss) {
+/**
+ * Top-left compact Biome & Loop pill (`LOOP II · SOLAR CORONA`) + Sector progress pips
+ * + Active Sector Mutator pill right beneath when `sim.activeMutator` is present.
+ */
+function drawBiomeAndMutatorPills(ctx, sim) {
+  if (!sim) return;
+  const biome = sim.biome;
+  const biomeName = (biome && biome.name ? biome.name : 'ACCRETION RIM').toUpperCase();
+  const accent = (biome && (biome.accent || biome.palette?.accent)) || '#38f9ff';
+  const loopCount = Math.max(1, sim.loopCount || 1);
+  const sectorInBiome = Math.max(1, Math.min(3, sim.sectorInBiome || (((Math.max(1, sim.wave || 1) - 1) % 3) + 1)));
+
+  const x = 16;
+  const y = 14;
+  const h = 26;
+  const label = `LOOP ${toRoman(loopCount)} · ${biomeName}`;
+
+  ctx.save();
+  ctx.font = `700 11px ${MONO_FONT}`;
+  const textW = measureTextWidth(ctx, label, 6.7);
+  const pillW = Math.min(296, Math.max(168, Math.ceil(textW + 62)));
+
+  // Main Biome & Loop pill
+  ctx.fillStyle = 'rgba(6, 10, 22, 0.84)';
+  ctx.strokeStyle = hexAlpha(accent, 0.56);
+  ctx.lineWidth = 1.15;
+  chamferRectPath(ctx, x, y, pillW, h, 6);
+  ctx.fill();
+  ctx.stroke();
+
+  // Left biome accent bar
+  ctx.fillStyle = accent;
+  ctx.fillRect(x + 5, y + 5, 3, h - 10);
+
+  // Label text
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#edf7ff';
+  const fitted = fitTextToWidth(ctx, label, pillW - 54, 6.7);
+  ctx.fillText(fitted, x + 14, y + h * 0.5 + 0.5);
+
+  // 3 sector progress pips inside right side of pill (pip 3 = Boss sector!)
+  const pipBaseX = x + pillW - 30;
+  const pipY = y + h * 0.5;
+  for (let s = 0; s < 3; s++) {
+    const filled = s < sectorInBiome;
+    const isBossPip = s === 2;
+    ctx.fillStyle = filled
+      ? (isBossPip ? '#ff5a88' : accent)
+      : 'rgba(120, 148, 190, 0.28)';
+    ctx.beginPath();
+    ctx.arc(pipBaseX + s * 9, pipY, isBossPip && filled ? 3.0 : 2.3, 0, TWO_PI);
+    ctx.fill();
+  }
+
+  // Active Sector Mutator pill directly below when present
+  const mut = sim.activeMutator;
+  if (mut && mut.name) {
+    const mutY = y + h + 6;
+    const mutH = 22;
+    const mutAccent = mut.accent || '#b56bff';
+    const mutLabel = `MUTATOR · ${String(mut.name).toUpperCase()}`;
+
+    ctx.font = `700 10px ${MONO_FONT}`;
+    const mutTextW = measureTextWidth(ctx, mutLabel, 6.1);
+    const mutW = Math.min(316, Math.max(146, Math.ceil(mutTextW + 26)));
+
+    ctx.fillStyle = 'rgba(9, 8, 22, 0.82)';
+    ctx.strokeStyle = hexAlpha(mutAccent, 0.55);
+    ctx.lineWidth = 1.05;
+    roundedRectPath(ctx, x, mutY, mutW, mutH, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    // Glowing mutator diamond icon
+    ctx.fillStyle = mutAccent;
+    ctx.beginPath();
+    ctx.moveTo(x + 10, mutY + mutH * 0.5 - 3.5);
+    ctx.lineTo(x + 13.5, mutY + mutH * 0.5);
+    ctx.lineTo(x + 10, mutY + mutH * 0.5 + 3.5);
+    ctx.lineTo(x + 6.5, mutY + mutH * 0.5);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#e7e2ff';
+    ctx.fillText(fitTextToWidth(ctx, mutLabel, mutW - 22, 6.1), x + 19, mutY + mutH * 0.5 + 0.5);
+  }
+
+  ctx.restore();
+}
+
+function drawBossHealthBar(ctx, hudState, boss, sim) {
   if (!boss || boss.hp <= 0 || boss.maxHp <= 0) return;
 
-  const barW = 472;
+  const barW = 486;
   const barH = 14;
   const bx = (ARENA_W - barW) * 0.5;
   const by = 40;
   const hpRatio = Math.max(0, Math.min(1, boss.hp / boss.maxHp));
   const trailRatio = Math.max(hpRatio, Math.min(1, hudState.bossTrailHp));
   const phase = boss.phase || 1;
-  const bossName = boss.name || 'THE SINGULARITY ARCHITECT';
+  const bossId = boss.bossId || boss.kind || 'architect';
+  const bossName = String(boss.name || sim?.biome?.bossName || 'THE SINGULARITY ARCHITECT').toUpperCase();
+  const biomeAccent = sim?.biome?.accent || boss.color || '#a86eff';
+  const biomeSecondary = sim?.biome?.accentSecondary || '#38f9ff';
 
-  // Count living pylons if present
+  // Count living pylons/nodes or active Chronos clones
   let alivePylons = 0;
   let totalPylons = 0;
   if (Array.isArray(boss.pylons)) {
     totalPylons = boss.pylons.length;
     for (let i = 0; i < totalPylons; i++) {
       const p = boss.pylons[i];
-      if (p && p.alive !== false && (p.hp === undefined || p.hp > 0)) {
+      if (p && p.alive !== false && !p.dead && (p.hp === undefined || p.hp > 0)) {
         alivePylons++;
       }
     }
   }
+  const activeClones = Array.isArray(boss.clones) ? boss.clones.length : 0;
 
   ctx.save();
 
@@ -412,7 +672,7 @@ function drawBossHealthBar(ctx, hudState, boss) {
   const panelW = barW + padX * 2;
   const panelH = barH + 36;
 
-  ctx.fillStyle = 'rgba(7, 11, 24, 0.84)';
+  ctx.fillStyle = 'rgba(7, 11, 24, 0.86)';
   ctx.beginPath();
   ctx.moveTo(panelX + 12, panelY);
   ctx.lineTo(panelX + panelW - 12, panelY);
@@ -425,21 +685,10 @@ function drawBossHealthBar(ctx, hudState, boss) {
   ctx.closePath();
   ctx.fill();
 
-  const accent = phase >= 3 ? '#ff4e74' : phase === 2 ? '#ff62d8' : '#a86eff';
-  ctx.strokeStyle = phase >= 3
-    ? 'rgba(255, 86, 122, 0.65)'
-    : phase === 2
-      ? 'rgba(255, 102, 220, 0.58)'
-      : 'rgba(130, 170, 255, 0.5)';
-  ctx.lineWidth = 1.25;
+  const accent = phase >= 3 ? '#ff4e74' : phase === 2 ? biomeSecondary : biomeAccent;
+  ctx.strokeStyle = hexAlpha(accent, 0.68);
+  ctx.lineWidth = 1.3;
   ctx.stroke();
-
-  // Boss Title (left) & Phase label + 3 Phase Pips (right)
-  ctx.font = '700 12px ui-monospace, "SF Mono", Menlo, Consolas, monospace';
-  ctx.textBaseline = 'middle';
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#eaf4ff';
-  ctx.fillText(bossName, bx, by - 12);
 
   // Phase pips (3 hexagonal diamonds representing Phases 1, 2, 3 remaining)
   const remainingPhases = Math.max(1, 4 - phase);
@@ -469,12 +718,36 @@ function drawBossHealthBar(ctx, hudState, boss) {
     }
   }
 
+  // Right-aligned Phase + Pylon/Node/Clone count tag
+  ctx.textBaseline = 'middle';
   ctx.textAlign = 'right';
-  ctx.font = '700 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+  ctx.font = `700 10.5px ${MONO_FONT}`;
   ctx.fillStyle = accent;
-  const roman = ROMAN_PHASES[Math.min(ROMAN_PHASES.length - 1, Math.max(0, phase - 1))];
-  const shieldTag = alivePylons > 0 ? `  [PYLONS ${alivePylons}/${totalPylons}]` : '';
-  ctx.fillText(`PHASE ${roman}${shieldTag}`, pipStartX - 46, by - 12);
+  const roman = toRoman(phase);
+  let unitTag = '';
+  if (alivePylons > 0) {
+    const unitWord = bossId === 'leviathan'
+      ? 'NODES'
+      : bossId === 'sovereign'
+        ? 'CROWN'
+        : bossId === 'helios'
+          ? 'CORONA'
+          : 'PYLONS';
+    unitTag = ` [${unitWord} ${alivePylons}/${totalPylons}]`;
+  } else if (bossId === 'chronos' && activeClones > 0) {
+    unitTag = ` [MIRAGES ${activeClones}]`;
+  }
+  const rightStatus = `PHASE ${roman}${unitTag}`;
+  const rightStatusX = pipStartX - 46;
+  ctx.fillText(rightStatus, rightStatusX, by - 12);
+
+  // Left-aligned Boss Title (dynamically fitted so it NEVER collides with right status!)
+  const rightStatusW = measureTextWidth(ctx, rightStatus, 6.4);
+  const maxTitleW = Math.max(120, (rightStatusX - rightStatusW - 12) - bx);
+  ctx.font = `700 12px ${MONO_FONT}`;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#eef7ff';
+  ctx.fillText(fitTextToWidth(ctx, bossName, maxTitleW, 7.2), bx, by - 12);
 
   // Health Bar Track
   ctx.fillStyle = 'rgba(16, 24, 46, 0.95)';
@@ -486,22 +759,27 @@ function drawBossHealthBar(ctx, hudState, boss) {
     ctx.fillRect(bx, by, barW * trailRatio, barH);
   }
 
-  // Active HP fill (sleek horizontal dual-tone gradient)
+  // Active HP fill (biome-themed dual-tone gradient escalating per phase)
   const fillW = barW * hpRatio;
   if (fillW > 0.5) {
-    const grad = ctx.createLinearGradient(bx, by, bx + barW, by);
-    if (phase >= 3) {
-      grad.addColorStop(0, '#ff3562');
-      grad.addColorStop(1, '#ffb84d');
-    } else if (phase === 2) {
-      grad.addColorStop(0, '#9f4dff');
-      grad.addColorStop(1, '#ff5cd6');
+    if (typeof ctx.createLinearGradient === 'function') {
+      const grad = ctx.createLinearGradient(bx, by, bx + barW, by);
+      if (phase >= 3) {
+        grad.addColorStop(0, '#ff3562');
+        grad.addColorStop(0.55, biomeAccent);
+        grad.addColorStop(1, '#ffd166');
+      } else if (phase === 2) {
+        grad.addColorStop(0, biomeAccent);
+        grad.addColorStop(1, biomeSecondary);
+      } else {
+        grad.addColorStop(0, biomeAccent);
+        grad.addColorStop(0.65, boss.color || biomeAccent);
+        grad.addColorStop(1, biomeSecondary);
+      }
+      ctx.fillStyle = grad;
     } else {
-      grad.addColorStop(0, '#3be8ff');
-      grad.addColorStop(0.55, '#8f62ff');
-      grad.addColorStop(1, '#d95cff');
+      ctx.fillStyle = accent;
     }
-    ctx.fillStyle = grad;
     ctx.fillRect(bx, by, fillW, barH);
 
     // Specular highlight strip along top of bar
@@ -515,7 +793,7 @@ function drawBossHealthBar(ctx, hudState, boss) {
   ctx.fillRect(bx + barW * 0.667 - 1, by, 2, barH);
 
   // Crisp bar outline
-  ctx.strokeStyle = 'rgba(190, 226, 255, 0.35)';
+  ctx.strokeStyle = hexAlpha(accent, 0.45);
   ctx.lineWidth = 1;
   ctx.strokeRect(bx + 0.5, by + 0.5, barW - 1, barH - 1);
 
@@ -545,20 +823,23 @@ function drawWaveBanner(ctx, hudState, reducedMotion) {
 
   const cx = ARENA_W * 0.5;
   const cy = 148 + slideY;
-  const isBoss = hudState.bannerIsBoss;
-  const accent = isBoss ? '#ff64c8' : '#5ef5ff';
+  const accent = hudState.bannerAccent || (hudState.bannerIsBoss ? '#ff64c8' : '#5ef5ff');
   const lineW = (reducedMotion ? 220 : 120 + alpha * 140);
 
   ctx.save();
   ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
 
   // Translucent horizontal glow strip behind text
-  const stripGrad = ctx.createLinearGradient(cx - 260, cy, cx + 260, cy);
-  stripGrad.addColorStop(0, 'rgba(5, 7, 14, 0)');
-  stripGrad.addColorStop(0.25, 'rgba(8, 14, 30, 0.68)');
-  stripGrad.addColorStop(0.75, 'rgba(8, 14, 30, 0.68)');
-  stripGrad.addColorStop(1, 'rgba(5, 7, 14, 0)');
-  ctx.fillStyle = stripGrad;
+  if (typeof ctx.createLinearGradient === 'function') {
+    const stripGrad = ctx.createLinearGradient(cx - 260, cy, cx + 260, cy);
+    stripGrad.addColorStop(0, 'rgba(5, 7, 14, 0)');
+    stripGrad.addColorStop(0.25, 'rgba(8, 14, 30, 0.68)');
+    stripGrad.addColorStop(0.75, 'rgba(8, 14, 30, 0.68)');
+    stripGrad.addColorStop(1, 'rgba(5, 7, 14, 0)');
+    ctx.fillStyle = stripGrad;
+  } else {
+    ctx.fillStyle = 'rgba(8, 14, 30, 0.68)';
+  }
   ctx.fillRect(cx - 260, cy - 28, 520, 58);
 
   // Horizontal laser hairline rule
@@ -572,7 +853,7 @@ function drawWaveBanner(ctx, hudState, reducedMotion) {
   // Main wave title
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.font = '800 22px ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+  ctx.font = `800 22px ${MONO_FONT}`;
   ctx.lineWidth = 4;
   ctx.strokeStyle = 'rgba(5, 7, 14, 0.9)';
   ctx.strokeText(hudState.bannerTitle, cx, cy - 11);
@@ -580,9 +861,115 @@ function drawWaveBanner(ctx, hudState, reducedMotion) {
   ctx.fillText(hudState.bannerTitle, cx, cy - 11);
 
   // Subtitle
-  ctx.font = '600 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+  ctx.font = `600 11px ${MONO_FONT}`;
   ctx.fillStyle = accent;
   ctx.fillText(hudState.bannerSubtitle.toUpperCase(), cx, cy + 18);
+
+  ctx.restore();
+}
+
+/**
+ * Non-blocking Rift Comms Transmission Strip (bottom-center above replay bar).
+ * Displays speaker badge (`[VEX-9]`, `[ORACLE]`, `[ENTITY]`) and 1-line English transmission,
+ * fading smoothly after ~4.5s without ever obstructing the player or center playfield.
+ */
+function drawTransmissionStrip(ctx, hudState, isReplay, showTelemetry, reducedMotion) {
+  if (!hudState.txActive || !hudState.txText) return;
+
+  const dur = hudState.txDuration > 0.2 ? hudState.txDuration : 4.5;
+  const elapsed = hudState.txTimer;
+  if (elapsed >= dur) return;
+
+  const fadeIn = 0.24;
+  const fadeOut = 0.68;
+  let alpha = 1;
+  let offsetY = 0;
+  if (elapsed < fadeIn) {
+    const k = elapsed / fadeIn;
+    const ease = 1 - (1 - k) * (1 - k);
+    alpha = ease;
+    offsetY = reducedMotion ? 0 : (1 - ease) * 10;
+  } else if (elapsed > dur - fadeOut) {
+    const k = (dur - elapsed) / fadeOut;
+    alpha = k * k;
+    offsetY = reducedMotion ? 0 : (1 - k) * 6;
+  }
+
+  const speakerBadge = `[${hudState.txSpeakerId}]`;
+  const speakerCol = hudState.txSpeakerColor || '#38f9ff';
+  const accent = hudState.txAccent || speakerCol;
+  const h = 34;
+
+  // Keep cleanly above bottom Chrono readout AND above DOM .replay-bar during replay,
+  // and shifted right of the 336px F3 telemetry panel when telemetry is toggled open.
+  const maxAllowedW = showTelemetry ? 660 : 780;
+  const centerX = showTelemetry ? 740 : ARENA_W * 0.5;
+  const baseY = isReplay ? ARENA_H - 112 : ARENA_H - 64;
+  const y = baseY + offsetY;
+
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+
+  ctx.font = `700 11px ${MONO_FONT}`;
+  const badgeW = Math.ceil(measureTextWidth(ctx, speakerBadge, 6.8) + 14);
+  ctx.font = `600 11.5px ${MONO_FONT}`;
+  const rawTextW = measureTextWidth(ctx, hudState.txText, 6.7);
+  const w = Math.min(maxAllowedW, Math.max(320, Math.ceil(badgeW + rawTextW + 52)));
+  const x = Math.max(16, Math.min(ARENA_W - w - 16, centerX - w * 0.5));
+
+  // Sleek dark translucent bar
+  ctx.fillStyle = 'rgba(5, 9, 22, 0.86)';
+  ctx.strokeStyle = hexAlpha(accent, 0.56);
+  ctx.lineWidth = 1.15;
+  chamferRectPath(ctx, x, y, w, h, 7);
+  ctx.fill();
+  ctx.stroke();
+
+  // Top-left accent rail
+  ctx.fillStyle = accent;
+  ctx.fillRect(x + 8, y + 1, Math.min(110, w * 0.25), 2);
+
+  // Subtle remaining-time progress hairline along bottom edge
+  const remainFrac = Math.max(0, 1 - elapsed / dur);
+  ctx.fillStyle = hexAlpha(accent, 0.38);
+  ctx.fillRect(x + 8, y + h - 2.5, (w - 16) * remainFrac, 1.5);
+
+  // Speaker badge pill (`[VEX-9]`, `[ORACLE]`, `[ENTITY]`)
+  const bx = x + 10;
+  const by = y + 6;
+  const bh = h - 12;
+  ctx.fillStyle = hexAlpha(speakerCol, 0.18);
+  ctx.strokeStyle = hexAlpha(speakerCol, 0.72);
+  ctx.lineWidth = 1;
+  roundedRectPath(ctx, bx, by, badgeW, bh, 4);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.font = `700 10.5px ${MONO_FONT}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = speakerCol;
+  ctx.fillText(speakerBadge, bx + badgeW * 0.5, y + h * 0.5 + 0.5);
+
+  // Mini animated comms signal bars (3 tiny vertical ticks)
+  const sigX = bx + badgeW + 8;
+  const sigBaseY = y + h * 0.5 + 5;
+  ctx.fillStyle = accent;
+  for (let b = 0; b < 3; b++) {
+    const wave = reducedMotion
+      ? (b === 1 ? 8 : 5)
+      : 3 + (0.5 + 0.5 * Math.sin(hudState.clock * 11 + b * 1.9)) * 7;
+    ctx.fillRect(sigX + b * 3.5, sigBaseY - wave, 2, wave);
+  }
+
+  // Crisp 1-line English transmission message
+  const msgX = sigX + 16;
+  const maxMsgW = Math.max(80, x + w - msgX - 14);
+  ctx.font = `600 11.5px ${MONO_FONT}`;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#e8f3ff';
+  ctx.fillText(fitTextToWidth(ctx, hudState.txText, maxMsgW, 6.7), msgX, y + h * 0.5 + 0.5);
 
   ctx.restore();
 }
@@ -591,7 +978,7 @@ function drawReplayBadge(ctx, hudState, sim, reducedMotion) {
   const w = 178;
   const h = 30;
   const x = ARENA_W - w - 18;
-  const y = 18;
+  const y = 14;
 
   ctx.save();
 
@@ -611,13 +998,13 @@ function drawReplayBadge(ctx, hudState, sim, reducedMotion) {
 
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.font = '700 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+  ctx.font = `700 11px ${MONO_FONT}`;
   ctx.fillStyle = '#d8f6ff';
   ctx.fillText('REPLAY', x + 26, y + h * 0.5);
 
   const tickStr = `T:${String(sim?.tick ?? 0).padStart(5, '0')}`;
   ctx.textAlign = 'right';
-  ctx.font = '600 10px ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+  ctx.font = `600 10px ${MONO_FONT}`;
   ctx.fillStyle = '#73e8ff';
   ctx.fillText(tickStr, x + w - 10, y + h * 0.5);
 
@@ -658,14 +1045,14 @@ function drawTelemetryOverlay(ctx, hudState, sim, perfStats) {
   ctx.fillStyle = 'rgba(42, 130, 210, 0.18)';
   ctx.fillRect(x + 1, y + 1, w - 2, 20);
 
-  ctx.font = '700 10px ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+  ctx.font = `700 10px ${MONO_FONT}`;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = '#73ecff';
   ctx.fillText('F3 TELEMETRY // ENGINE PROFILER', x + 12, y + 11);
 
   // Metrics rows
-  ctx.font = '600 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+  ctx.font = `600 11px ${MONO_FONT}`;
   const leftX = x + 12;
   const rightX = x + w - 12;
   let rowY = y + 34;
@@ -710,7 +1097,8 @@ function drawTelemetryOverlay(ctx, hudState, sim, perfStats) {
   ctx.fillText('TICK / WAVE', leftX, rowY);
   ctx.textAlign = 'right';
   ctx.fillStyle = '#e8f4ff';
-  ctx.fillText(`${sim?.tick ?? 0} / W${sim?.wave ?? 1}`, rightX, rowY);
+  const loopTag = (sim?.loopCount || 1) >= 2 ? ` · L${sim.loopCount}` : '';
+  ctx.fillText(`${sim?.tick ?? 0} / W${sim?.wave ?? 1}${loopTag}`, rightX, rowY);
 
   rowY += step;
   ctx.fillStyle = '#8fa9cc';
@@ -755,7 +1143,8 @@ function drawTelemetryOverlay(ctx, hudState, sim, perfStats) {
 
 /**
  * Draws full-arena screen-space overlays: Chrono vignette, damage rim,
- * Boss bar, Wave banner, Replay badge, and optional F3 telemetry panel.
+ * Top-left Biome & Mutator pills, Boss bar, Wave banner, non-blocking Rift Comms strip,
+ * Replay badge, and optional F3 telemetry panel.
  */
 export function drawHudOverlay(ctx, hudState, sim, perfStats, options = {}) {
   if (!hudState) return;
@@ -763,13 +1152,15 @@ export function drawHudOverlay(ctx, hudState, sim, perfStats, options = {}) {
   const showTelemetry = Boolean(options && options.showTelemetry);
   const isReplay = Boolean(options && options.isReplay);
 
-  drawChronoAndDamageVignette(ctx, hudState, reducedMotion);
+  drawChronoAndDamageVignette(ctx, hudState, sim, reducedMotion);
+  drawBiomeAndMutatorPills(ctx, sim);
 
   if (sim && sim.boss && sim.boss.hp > 0) {
-    drawBossHealthBar(ctx, hudState, sim.boss);
+    drawBossHealthBar(ctx, hudState, sim.boss, sim);
   }
 
   drawWaveBanner(ctx, hudState, reducedMotion);
+  drawTransmissionStrip(ctx, hudState, isReplay, showTelemetry, reducedMotion);
 
   if (isReplay) {
     drawReplayBadge(ctx, hudState, sim, reducedMotion);

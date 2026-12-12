@@ -53,5 +53,20 @@ export const INPUT_BITS = Object.freeze({
   CHRONO: 64,
 });
 
-export const REPLAY_VERSION = 1;
+export const REPLAY_VERSION_V1 = 1;
+export const REPLAY_VERSION = 2;
 export const SPATIAL_CELL_SIZE = 64;
+
+export const AI_POSTURES = Object.freeze({
+  AGGRESSIVE: 'AGGRESSIVE',
+  GRAZE_FARM: 'GRAZE_FARM',
+  SURVIVE: 'SURVIVE',
+  BOSS_BURST: 'BOSS_BURST',
+});
+
+export const DRAFT_ACTION_KINDS = Object.freeze({
+  PICK: 0,
+  REROLL: 1,
+  BANISH: 2,
+  ANOMALY: 3,
+});

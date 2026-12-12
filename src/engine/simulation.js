@@ -3,12 +3,10 @@ import {
   ARENA_H,
   FIXED_DT,
   PLAYER_RADIUS,
-  PLAYER_GRAZE_RADIUS,
   PLAYER_SPEED,
   DASH_SPEED,
   DASH_DURATION_TICKS,
   DASH_IFRAMES_TICKS,
-  CHRONO_TIME_SCALE,
   CHRONO_MAX,
   CHRONO_DRAIN_PER_SEC,
   CHRONO_GRAZE_GAIN,
@@ -16,6 +14,7 @@ import {
   DIFFICULTIES,
   INPUT_BITS,
   SPATIAL_CELL_SIZE,
+  DRAFT_ACTION_KINDS,
 } from './constants.js';
 import { createPRNG, computeStateHash } from './prng.js';
 import { SpatialHashGrid } from './spatialHash.js';
@@ -35,20 +34,40 @@ import {
   createGravityWell,
   createShard,
   createLaser,
+  createHazard,
   pushBulletCapped,
   pushWellCapped,
+  pushHazardCapped,
 } from './entities.js';
 import {
   rollUpgradeChoices,
   applyUpgrade,
   getUpgradeStacks,
+  hasSynergy,
+  hasPact,
+  getAscensionStacks,
+  getTotalAscensionLevel,
   getDashCooldownTicks,
   getPlayerDamageMultiplier,
+  getPlayerFireRateMultiplier,
+  getPlayerSpeedMultiplier,
+  getPlayerScoreMultiplier,
+  getPlayerCritStats,
+  getPlayerGrazeRadius,
+  getPlayerMaxChrono,
+  getPlayerChronoTimeScale,
+  getPlayerShardMagnetMultiplier,
   getChronoGainMultiplier,
   getChronoDrainMultiplier,
   getGrazingNovaThreshold,
   syncPlayerDrones,
 } from './upgrades.js';
+import {
+  getTransmissionForEvent,
+  rollAnomalyEvent,
+  checkLoreUnlocks,
+  getLoreById,
+} from './narrative.js';
 import { spawnWaveEntities, spawnEnemyAtSafeEdge } from './waves.js';
 import {
   updateBoss,
@@ -58,6 +77,19 @@ import {
 
 const TWO_PI = Math.PI * 2;
 const COMBO_DURATION_SEC = 4.2;
+
+const NARRATIVE_EVENT_TYPES = new Set([
+  'wave_start',
+  'biome_shift',
+  'loop_ascension',
+  'boss_spawn',
+  'boss_phase',
+  'boss_kill',
+  'synergy_unlock',
+  'upgrade_pick',
+  'anomaly_offer',
+  'anomaly_resolve',
+]);
 
 function compactInPlace(arr) {
   let write = 0;
@@ -89,6 +121,107 @@ function getComboMultiplier(combo) {
   return 1 + Math.min(4.0, combo * 0.1);
 }
 
+function getEnemyBulletSpeedMul(sim) {
+  const diffMul = sim.difficultyConfig?.bulletSpeedMul ?? 1.0;
+  const mutMul = sim.activeMutator?.bulletSpeedMul ?? 1.0;
+  const greedMul = hasPact(sim.player, 'pact_singularity_greed') ? 1.18 : 1.0;
+  return diffMul * mutMul * greedMul;
+}
+
+function getTotalScoreMul(sim) {
+  const diffMul = sim.difficultyConfig?.scoreMul ?? 1.0;
+  const mutMul = sim.activeMutator?.scoreMul ?? 1.0;
+  const playerMul = getPlayerScoreMultiplier(sim.player);
+  return diffMul * mutMul * playerMul;
+}
+
+function syncSimMeta(sim) {
+  const p = sim.player;
+  if (!p) return;
+  sim.combo = p.combo;
+  sim.rerolls = p.rerolls || 0;
+  sim.banishes = p.banishes || 0;
+  sim.activeSynergies = p.synergies || [];
+  sim.activePacts = p.pacts || [];
+  sim.ascensionLevel = getTotalAscensionLevel(p);
+  p.chronoMax = getPlayerMaxChrono(p);
+  p.grazeRadius = getPlayerGrazeRadius(p);
+}
+
+function buildRollOptions(sim, extra = null) {
+  const p = sim.player;
+  const base = {
+    banishedIds: p.banishedIds || [],
+    wave: sim.wave || 1,
+    activeSynergies: p.synergies || [],
+    activePacts: p.pacts || [],
+    ascensions: p.ascensions || {},
+  };
+  if (extra) {
+    return { ...base, ...extra };
+  }
+  return base;
+}
+
+function processNarrativeEvents(sim, eventsOut, startIndex) {
+  const endIndex = eventsOut.length;
+  let hasRelevant = false;
+  for (let i = startIndex; i < endIndex; i++) {
+    const ev = eventsOut[i];
+    if (ev && NARRATIVE_EVENT_TYPES.has(ev.type)) {
+      hasRelevant = true;
+      break;
+    }
+  }
+  if (!hasRelevant) return;
+
+  const slice = startIndex === 0 ? eventsOut.slice(0, endIndex) : eventsOut.slice(startIndex, endIndex);
+
+  for (let i = 0; i < slice.length; i++) {
+    const ev = slice[i];
+    if (!ev || !NARRATIVE_EVENT_TYPES.has(ev.type)) continue;
+    const tx = getTransmissionForEvent(ev, sim);
+    if (tx) {
+      sim.lastTransmission = {
+        speaker: tx.speaker,
+        title: tx.title,
+        text: tx.text,
+        accent: tx.accent,
+        ttlTicks: tx.ttlTicks,
+        tick: sim.tick,
+      };
+      eventsOut.push({
+        type: 'transmission',
+        speaker: tx.speaker,
+        title: tx.title,
+        text: tx.text,
+        accent: tx.accent,
+        ttlTicks: tx.ttlTicks,
+      });
+    }
+  }
+
+  const newlyUnlocked = checkLoreUnlocks(sim, slice);
+  if (newlyUnlocked.length > 0) {
+    if (!Array.isArray(sim.unlockedLoreIds)) {
+      sim.unlockedLoreIds = [];
+    }
+    for (let i = 0; i < newlyUnlocked.length; i++) {
+      const loreId = newlyUnlocked[i];
+      if (!sim.unlockedLoreIds.includes(loreId)) {
+        sim.unlockedLoreIds.push(loreId);
+        const entry = getLoreById(loreId);
+        eventsOut.push({
+          type: 'lore_unlock',
+          id: loreId,
+          title: entry ? entry.title : loreId,
+          category: entry ? entry.category : 'SECTOR',
+        });
+      }
+    }
+  }
+}
+
 function incrementCombo(sim, amount = 1) {
   const p = sim.player;
   p.combo += amount;
@@ -99,18 +232,151 @@ function incrementCombo(sim, amount = 1) {
   sim.combo = p.combo;
 }
 
+function triggerArcConduit(sim, originX, originY, sourceEnemyId, baseDamage, eventsOut) {
+  const p = sim.player;
+  const arcStacks = getUpgradeStacks(p, 'arc_conduit');
+  if (arcStacks <= 0) return;
+
+  const maxJumps = arcStacks;
+  const range = 145 + arcStacks * 25;
+  const rangeSq = range * range;
+  const arcDamage = baseDamage * (0.28 + 0.1 * arcStacks);
+
+  let jumps = 0;
+  for (let i = 0; i < sim.enemies.length && jumps < maxJumps; i++) {
+    const e = sim.enemies[i];
+    if (e.dead || e.id === sourceEnemyId) continue;
+    const dx = e.x - originX;
+    const dy = e.y - originY;
+    if (dx * dx + dy * dy <= rangeSq) {
+      jumps += 1;
+      damageEnemy(sim, e, arcDamage, dx, dy, eventsOut, true);
+      eventsOut.push({
+        type: 'arc_chain',
+        x: originX,
+        y: originY,
+        toX: e.x,
+        toY: e.y,
+        color: '#33f3c8',
+        id: e.id,
+      });
+    }
+  }
+}
+
+function triggerHorizonDetonation(sim, x, y, damage, eventsOut) {
+  const radius = 142;
+  const radiusSq = radius * radius;
+
+  for (let i = 0; i < sim.enemies.length; i++) {
+    const e = sim.enemies[i];
+    if (e.dead) continue;
+    const dx = e.x - x;
+    const dy = e.y - y;
+    const dSq = dx * dx + dy * dy;
+    if (dSq <= radiusSq) {
+      const dist = Math.sqrt(dSq) || 1;
+      // Pull briefly toward singularity detonation
+      e.vx -= (dx / dist) * 140;
+      e.vy -= (dy / dist) * 140;
+      damageEnemy(sim, e, damage, -dx, -dy, eventsOut, true);
+    }
+  }
+
+  if (sim.boss && !sim.boss.dead) {
+    for (let i = 0; i < sim.boss.pylons.length; i++) {
+      const py = sim.boss.pylons[i];
+      if (!py.alive || py.dead) continue;
+      const dx = py.x - x;
+      const dy = py.y - y;
+      if (dx * dx + dy * dy <= radiusSq) {
+        damageBossPylon(sim, sim.boss, py, damage, eventsOut);
+      }
+    }
+    if (sim.boss && !sim.boss.dead) {
+      const bdx = sim.boss.x - x;
+      const bdy = sim.boss.y - y;
+      if (bdx * bdx + bdy * bdy <= (radius + sim.boss.radius) * (radius + sim.boss.radius)) {
+        damageBossCore(sim, sim.boss, damage, eventsOut);
+      }
+    }
+  }
+
+  sim.shakeIntensity = Math.max(sim.shakeIntensity, 6);
+  eventsOut.push({
+    type: 'horizon_detonate',
+    x,
+    y,
+    color: '#c47dff',
+    intensity: 1.5,
+  });
+}
+
+function triggerBlinkImplosion(sim, x, y, eventsOut) {
+  const p = sim.player;
+  const clearSq = 128 * 128;
+  const blastR = 152;
+  const blastSq = blastR * blastR;
+  const blastDmg = 42 * getPlayerDamageMultiplier(p);
+
+  for (let i = 0; i < sim.bullets.length; i++) {
+    const b = sim.bullets[i];
+    if (b.dead || b.owner !== 'enemy') continue;
+    const dx = b.x - x;
+    const dy = b.y - y;
+    if (dx * dx + dy * dy <= clearSq) {
+      b.dead = true;
+    }
+  }
+
+  for (let i = 0; i < sim.enemies.length; i++) {
+    const e = sim.enemies[i];
+    if (e.dead) continue;
+    const dx = e.x - x;
+    const dy = e.y - y;
+    const dSq = dx * dx + dy * dy;
+    if (dSq <= blastSq) {
+      const dist = Math.sqrt(dSq) || 1;
+      e.vx -= (dx / dist) * 190;
+      e.vy -= (dy / dist) * 190;
+      damageEnemy(sim, e, blastDmg, -dx, -dy, eventsOut, true);
+    }
+  }
+
+  if (sim.boss && !sim.boss.dead) {
+    const bdx = sim.boss.x - x;
+    const bdy = sim.boss.y - y;
+    if (bdx * bdx + bdy * bdy <= (blastR + sim.boss.radius) * (blastR + sim.boss.radius)) {
+      damageBossCore(sim, sim.boss, blastDmg, eventsOut);
+    }
+  }
+
+  sim.shakeIntensity = Math.max(sim.shakeIntensity, 7);
+  eventsOut.push({
+    type: 'blink_implosion',
+    x,
+    y,
+    color: '#78a6ff',
+    intensity: 1.5,
+  });
+}
+
 function triggerGrazingNova(sim, eventsOut) {
   const p = sim.player;
   const novaStacks = getUpgradeStacks(p, 'grazing_nova');
   if (novaStacks <= 0) return;
 
-  const novaRadius = 220 + (novaStacks - 1) * 70;
+  const hasSupernova = hasSynergy(p, 'syn_temporal_supernova');
+  const novaRadius = 220 + (novaStacks - 1) * 70 + (hasSupernova ? 60 : 0);
   const novaRadiusSq = novaRadius * novaRadius;
-  const novaDamage = 35 * novaStacks;
+  const novaDamage = 35 * novaStacks * (hasSupernova ? 1.45 : 1.0);
   let clearedCount = 0;
+  let convertedCount = 0;
+  const shardDmg = 22 * getPlayerDamageMultiplier(p);
 
-  // Clear enemy bullets within shockwave radius
-  for (let i = 0; i < sim.bullets.length; i++) {
+  // Clear enemy bullets within shockwave radius (or convert to homing shards with Temporal Supernova!)
+  const bulletLen = sim.bullets.length;
+  for (let i = 0; i < bulletLen; i++) {
     const b = sim.bullets[i];
     if (b.dead || b.owner !== 'enemy') continue;
     const dx = b.x - p.x;
@@ -118,7 +384,35 @@ function triggerGrazingNova(sim, eventsOut) {
     if (dx * dx + dy * dy <= novaRadiusSq) {
       b.dead = true;
       clearedCount++;
+      if (hasSupernova && convertedCount < 16) {
+        convertedCount++;
+        const angle = Math.atan2(dy, dx);
+        pushBulletCapped(
+          sim,
+          createBullet(
+            sim.nextEntityId++,
+            'player',
+            b.x,
+            b.y,
+            Math.cos(angle) * 560,
+            Math.sin(angle) * 560,
+            4.5,
+            shardDmg,
+            '#ff70e2',
+            {
+              homingShard: true,
+              gravityTether: 3,
+              gravityMul: 0.25,
+              ttlTicks: 110,
+            }
+          )
+        );
+      }
     }
+  }
+
+  if (hasSupernova) {
+    p.chrono = p.chronoMax || CHRONO_MAX;
   }
 
   // Blast & knockback nearby enemies
@@ -135,7 +429,7 @@ function triggerGrazingNova(sim, eventsOut) {
       const ny = dy / dist;
       e.vx += nx * 240;
       e.vy += ny * 240;
-      damageEnemy(sim, e, novaDamage, nx * 200, ny * 200, eventsOut);
+      damageEnemy(sim, e, novaDamage, nx * 200, ny * 200, eventsOut, true);
     }
   }
 
@@ -159,19 +453,19 @@ function triggerGrazingNova(sim, eventsOut) {
     }
   }
 
-  const bonusScore = Math.round(clearedCount * 15 * sim.difficultyConfig.scoreMul);
+  const bonusScore = Math.round(clearedCount * 15 * getTotalScoreMul(sim));
   sim.score += bonusScore;
   p.novaPulseTicks = 22;
-  sim.shakeIntensity = Math.max(sim.shakeIntensity, 9);
+  sim.shakeIntensity = Math.max(sim.shakeIntensity, hasSupernova ? 12 : 9);
 
   eventsOut.push({
     type: 'player_graze',
     x: p.x,
     y: p.y,
     value: clearedCount,
-    color: '#ff66d9',
-    intensity: 2.2,
-    id: 'grazing_nova',
+    color: hasSupernova ? '#ff70e2' : '#ff66d9',
+    intensity: hasSupernova ? 2.6 : 2.2,
+    id: hasSupernova ? 'syn_temporal_supernova' : 'grazing_nova',
   });
 }
 
@@ -181,10 +475,12 @@ function handlePlayerGraze(sim, grazeX, grazeY, eventsOut) {
   p.grazeNovaCounter += 1;
   incrementCombo(sim, 1);
 
-  const chronoGain = CHRONO_GRAZE_GAIN * getChronoGainMultiplier(p);
-  p.chrono = Math.min(CHRONO_MAX, p.chrono + chronoGain);
+  const mutGrazeMul = sim.activeMutator?.grazeMul ?? 1.0;
+  const chronoGain = CHRONO_GRAZE_GAIN * getChronoGainMultiplier(p) * mutGrazeMul;
+  const chronoCap = p.chronoMax || CHRONO_MAX;
+  p.chrono = Math.min(chronoCap, p.chrono + chronoGain);
 
-  const grazeScore = Math.round(25 * getComboMultiplier(p.combo) * sim.difficultyConfig.scoreMul);
+  const grazeScore = Math.round(25 * getComboMultiplier(p.combo) * getTotalScoreMul(sim) * mutGrazeMul);
   sim.score += grazeScore;
 
   eventsOut.push({
@@ -205,30 +501,78 @@ function handlePlayerGraze(sim, grazeX, grazeY, eventsOut) {
   }
 }
 
-function damagePlayer(sim, amount, hitX, hitY, eventsOut) {
+function applyReactivePurge(sim, baseRadius, eventsOut) {
   const p = sim.player;
-  if (p.dead || p.invulnTicks > 0 || sim.status !== 'playing') return;
+  const reactiveStacks = getUpgradeStacks(p, 'reactive_plating');
+  const immortal = hasSynergy(p, 'syn_immortal_chassis');
+  const clearR = immortal ? 1800 : baseRadius + reactiveStacks * 55;
+  const clearSq = clearR * clearR;
 
-  p.hp = Math.max(0, p.hp - Math.max(1, amount));
-  p.combo = 0;
-  p.comboTimer = 0;
-  sim.combo = 0;
-  p.invulnTicks = 64;
-  p.hitFlashTicks = 18;
-  sim.hitStopTicks = Math.max(sim.hitStopTicks, 5);
-  sim.shakeIntensity = Math.max(sim.shakeIntensity, 14);
-
-  // Small mercy pulse clearing immediate overlapping bullets on hit
-  const mercySq = 105 * 105;
   for (let i = 0; i < sim.bullets.length; i++) {
     const b = sim.bullets[i];
     if (b.dead || b.owner !== 'enemy') continue;
     const dx = b.x - p.x;
     const dy = b.y - p.y;
-    if (dx * dx + dy * dy <= mercySq) {
+    if (dx * dx + dy * dy <= clearSq) {
       b.dead = true;
     }
   }
+
+  if (reactiveStacks > 0 || immortal) {
+    const blastR = immortal ? 260 : 155 + reactiveStacks * 40;
+    const blastSq = blastR * blastR;
+    const blastDmg = (26 * Math.max(1, reactiveStacks) + (immortal ? 30 : 0)) * getPlayerDamageMultiplier(p);
+    for (let i = 0; i < sim.enemies.length; i++) {
+      const e = sim.enemies[i];
+      if (e.dead) continue;
+      const dx = e.x - p.x;
+      const dy = e.y - p.y;
+      const dSq = dx * dx + dy * dy;
+      if (dSq <= blastSq) {
+        const dist = Math.sqrt(dSq) || 1;
+        e.vx += (dx / dist) * 260;
+        e.vy += (dy / dist) * 260;
+        damageEnemy(sim, e, blastDmg, dx, dy, eventsOut, true);
+      }
+    }
+  }
+}
+
+function damagePlayer(sim, amount, hitX, hitY, eventsOut) {
+  const p = sim.player;
+  if (p.dead || p.invulnTicks > 0 || sim.status !== 'playing') return;
+
+  // Aegis Shield absorbs full incoming hit without hull loss or combo break!
+  if ((p.aegisShield || 0) > 0) {
+    p.aegisShield -= 1;
+    p.invulnTicks = 44;
+    p.hitFlashTicks = 12;
+    sim.hitStopTicks = Math.max(sim.hitStopTicks, 4);
+    sim.shakeIntensity = Math.max(sim.shakeIntensity, 10);
+    applyReactivePurge(sim, 130, eventsOut);
+    eventsOut.push({
+      type: 'aegis_break',
+      x: hitX,
+      y: hitY,
+      value: p.aegisShield,
+      color: '#7cf2ff',
+      intensity: 1.5,
+    });
+    return;
+  }
+
+  p.hp = Math.max(0, p.hp - Math.max(1, amount));
+  p.combo = 0;
+  p.comboTimer = 0;
+  sim.combo = 0;
+  const reactiveStacks = getUpgradeStacks(p, 'reactive_plating');
+  p.invulnTicks = 64 + reactiveStacks * 10;
+  p.hitFlashTicks = 18;
+  sim.hitStopTicks = Math.max(sim.hitStopTicks, 5);
+  sim.shakeIntensity = Math.max(sim.shakeIntensity, 14);
+
+  // Mercy pulse (+ Reactive Plating / Immortal Chassis arena purge)
+  applyReactivePurge(sim, 105, eventsOut);
 
   eventsOut.push({
     type: 'player_hit',
@@ -254,7 +598,6 @@ function damagePlayer(sim, amount, hitX, hitY, eventsOut) {
 
 function spawnFractalSplit(sim, parent, impactVx, impactVy, eventsOut) {
   const norm = normalizeVec(impactVx, impactVy);
-  // Perpendicular eject vector
   const px = norm.len > 0.001 ? -norm.y : 0;
   const py = norm.len > 0.001 ? norm.x : 1;
 
@@ -267,7 +610,8 @@ function spawnFractalSplit(sim, parent, impactVx, impactVy, eventsOut) {
       cx,
       cy,
       sim.wave,
-      sim.difficultyConfig
+      sim.difficultyConfig,
+      null
     );
     child.splitGen = 1;
     child.radius = 12;
@@ -285,15 +629,31 @@ function spawnFractalSplit(sim, parent, impactVx, impactVy, eventsOut) {
       x: child.x,
       y: child.y,
       color: child.color,
+      kind: child.kind,
       id: child.id,
     });
   }
 }
 
-function damageEnemy(sim, enemy, amount, impactVx, impactVy, eventsOut) {
+function damageEnemy(sim, enemy, amount, impactVx, impactVy, eventsOut, isSecondary = false) {
   if (!enemy || enemy.dead) return;
-  enemy.hp -= amount;
+  const eliteMul = enemy.eliteAffix && hasPact(sim.player, 'pact_apex_hunter') ? 1.5 : 1.0;
+  const finalAmount = amount * eliteMul;
+  enemy.hp -= finalAmount;
   enemy.hitFlashTicks = 5;
+
+  // Void Anchor micro-stagger on direct hits
+  const voidAnchorStacks = getUpgradeStacks(sim.player, 'void_anchor');
+  if (!isSecondary && voidAnchorStacks > 0) {
+    const damp = Math.max(0.55, 1 - 0.12 * voidAnchorStacks);
+    enemy.vx *= damp;
+    enemy.vy *= damp;
+  }
+
+  // Arc Conduit chain lightning on direct hits
+  if (!isSecondary) {
+    triggerArcConduit(sim, enemy.x, enemy.y, enemy.id, finalAmount, eventsOut);
+  }
 
   if (enemy.hp <= 0) {
     enemy.hp = 0;
@@ -302,16 +662,19 @@ function damageEnemy(sim, enemy, amount, impactVx, impactVy, eventsOut) {
     incrementCombo(sim, 1);
 
     const scoreAward = Math.round(
-      enemy.scoreValue * getComboMultiplier(sim.player.combo) * sim.difficultyConfig.scoreMul
+      enemy.scoreValue * getComboMultiplier(sim.player.combo) * getTotalScoreMul(sim)
     );
     sim.score += scoreAward;
 
     const chronoGain = CHRONO_KILL_GAIN * getChronoGainMultiplier(sim.player);
-    sim.player.chrono = Math.min(CHRONO_MAX, sim.player.chrono + chronoGain);
+    const chronoCap = sim.player.chronoMax || CHRONO_MAX;
+    sim.player.chrono = Math.min(chronoCap, sim.player.chrono + chronoGain);
 
     // Drop magnetized energy shards
-    const shardCount = enemy.kind === 'juggernaut' ? 5 : (enemy.kind === 'weaver' ? 3 : 2);
-    const shardValue = enemy.kind === 'juggernaut' ? 60 : 35;
+    const baseShards =
+      enemy.kind === 'juggernaut' ? 5 : (enemy.kind === 'weaver' || enemy.kind === 'prism' ? 3 : 2);
+    const shardCount = baseShards + (enemy.eliteAffix ? 2 : 0);
+    const shardValue = (enemy.kind === 'juggernaut' ? 60 : 35) + (enemy.eliteAffix ? 20 : 0);
     for (let i = 0; i < shardCount; i++) {
       const a = sim.prng.range(0, TWO_PI);
       const spd = sim.prng.range(70, 150);
@@ -327,12 +690,45 @@ function damageEnemy(sim, enemy, amount, impactVx, impactVy, eventsOut) {
       );
     }
 
+    // VOLATILE Elite Affix bursts a radial bullet ring on death!
+    if (enemy.eliteAffix === 'VOLATILE') {
+      const burstCount = 8;
+      const spd = 205 * getEnemyBulletSpeedMul(sim);
+      const baseAngle = enemy.angle || 0;
+      for (let k = 0; k < burstCount; k++) {
+        const a = baseAngle + (k * TWO_PI) / burstCount;
+        pushBulletCapped(
+          sim,
+          createBullet(
+            sim.nextEntityId++,
+            'enemy',
+            enemy.x + Math.cos(a) * 10,
+            enemy.y + Math.sin(a) * 10,
+            Math.cos(a) * spd,
+            Math.sin(a) * spd,
+            5,
+            1,
+            '#ff5522',
+            { gravityMul: 0.85, ttlTicks: 240 }
+          )
+        );
+      }
+      eventsOut.push({
+        type: 'elite_volatile',
+        x: enemy.x,
+        y: enemy.y,
+        color: '#ff5522',
+        intensity: 1.4,
+        id: enemy.id,
+      });
+    }
+
     // Fractal splits into 2 fast sub-prisms on first-generation death
     if (enemy.kind === 'fractal' && enemy.splitGen === 0) {
       spawnFractalSplit(sim, enemy, impactVx, impactVy, eventsOut);
     }
 
-    if (enemy.kind === 'juggernaut') {
+    if (enemy.kind === 'juggernaut' || enemy.eliteAffix) {
       sim.hitStopTicks = Math.max(sim.hitStopTicks, 3);
       sim.shakeIntensity = Math.max(sim.shakeIntensity, 8);
     } else {
@@ -344,8 +740,10 @@ function damageEnemy(sim, enemy, amount, impactVx, impactVy, eventsOut) {
       x: enemy.x,
       y: enemy.y,
       value: scoreAward,
-      color: enemy.color,
-      intensity: enemy.kind === 'juggernaut' ? 1.6 : 1.0,
+      color: enemy.affixColor || enemy.color,
+      kind: enemy.kind,
+      eliteAffix: enemy.eliteAffix,
+      intensity: enemy.kind === 'juggernaut' || enemy.eliteAffix ? 1.6 : 1.0,
       id: enemy.id,
     });
   } else {
@@ -353,11 +751,25 @@ function damageEnemy(sim, enemy, amount, impactVx, impactVy, eventsOut) {
       type: 'enemy_hit',
       x: enemy.x,
       y: enemy.y,
-      value: amount,
+      value: finalAmount,
       color: enemy.color,
       id: enemy.id,
     });
   }
+}
+
+function isNearAnyWell(sim, x, y, extraMargin = 1.45) {
+  for (let w = 0; w < sim.wells.length; w++) {
+    const well = sim.wells[w];
+    if (well.dead) continue;
+    const dx = well.x - x;
+    const dy = well.y - y;
+    const r = well.radius * extraMargin;
+    if (dx * dx + dy * dy <= r * r) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function firePlayerWeapon(sim, eventsOut) {
@@ -365,10 +777,30 @@ function firePlayerWeapon(sim, eventsOut) {
   const forkedStacks = getUpgradeStacks(p, 'forked_plasma');
   const tetherStacks = getUpgradeStacks(p, 'gravity_tether');
   const ricochetStacks = getUpgradeStacks(p, 'ricochet_prism');
+  const voidAnchorStacks = getUpgradeStacks(p, 'void_anchor');
+  const lanceStacks = getUpgradeStacks(p, 'singularity_lance');
+  const temporalEchoStacks = getUpgradeStacks(p, 'temporal_echo');
+  const plasmaCapStacks = getUpgradeStacks(p, 'plasma_capacitor');
 
-  const fireInterval = forkedStacks >= 3 ? 5 : (forkedStacks === 2 ? 6 : 7);
-  const baseDamage = 16 * getPlayerDamageMultiplier(p);
-  const bulletSpeed = 760;
+  const prismSyn = hasSynergy(p, 'syn_prism_annihilator');
+  const horizonSyn = hasSynergy(p, 'syn_horizon_cannon');
+
+  const baseInterval = forkedStacks >= 3 ? 5 : (forkedStacks === 2 ? 6 : 7);
+  const fireRateMul = getPlayerFireRateMultiplier(p);
+  const fireInterval = Math.max(2, Math.round(baseInterval / Math.max(0.5, fireRateMul)));
+
+  let baseDamage = 16 * getPlayerDamageMultiplier(p);
+  if (voidAnchorStacks > 0 && isNearAnyWell(sim, p.x, p.y, 1.5)) {
+    baseDamage *= 1 + 0.14 * voidAnchorStacks;
+  }
+
+  const critStats = getPlayerCritStats(p);
+  const isCrit = critStats.chance > 0 && sim.prng.next() < critStats.chance;
+  if (isCrit) {
+    baseDamage *= critStats.multiplier;
+  }
+
+  const bulletSpeed = 760 * (1 + 0.08 * plasmaCapStacks);
 
   let offsets;
   if (forkedStacks <= 0) {
@@ -379,33 +811,103 @@ function firePlayerWeapon(sim, eventsOut) {
     offsets = [0, -0.13, 0.13, -0.26, 0.26];
   }
 
-  const color = tetherStacks > 0 ? '#7de8ff' : '#3cf2ff';
+  const defaultColor = isCrit
+    ? '#fff066'
+    : (prismSyn ? '#fff066' : (tetherStacks > 0 ? '#7de8ff' : '#3cf2ff'));
+
   for (let i = 0; i < offsets.length; i++) {
     const a = p.aimAngle + offsets[i];
     const cosA = Math.cos(a);
     const sinA = Math.sin(a);
-    // Side streams do 82% damage for balanced power scaling
-    const dmg = i === 0 ? baseDamage : baseDamage * 0.82;
+    const isCenter = i === 0;
+    const isPrismBeam = prismSyn && i < 3;
+    const dmg = isCenter ? baseDamage : baseDamage * 0.82;
+    const pierce = isPrismBeam || (isCenter && lanceStacks >= 2);
+    const pierceLeft = !pierce && isCenter && lanceStacks > 0 ? lanceStacks : 0;
+
+    const b = createBullet(
+      sim.nextEntityId++,
+      'player',
+      p.x + cosA * 14,
+      p.y + sinA * 14,
+      cosA * bulletSpeed,
+      sinA * bulletSpeed,
+      isCenter && lanceStacks > 0 ? 5.5 : 4.5,
+      dmg,
+      isCenter && lanceStacks > 0 && !isCrit ? '#ff52b8' : defaultColor,
+      {
+        bouncesLeft: isPrismBeam ? Math.max(2, ricochetStacks) : ricochetStacks,
+        gravityTether: tetherStacks,
+        voidAnchor: voidAnchorStacks,
+        gravityMul: tetherStacks > 0 ? 0.35 : 0.42,
+        pierce,
+        prismBeam: isPrismBeam,
+        lance: isCenter && lanceStacks > 0,
+        crit: isCrit,
+        ttlTicks: 115 + ricochetStacks * 35,
+      }
+    );
+    b.pierceLeft = pierceLeft;
+    b.lastHitId = -1;
+    pushBulletCapped(sim, b);
+  }
+
+  // Temporal Echo ghost shot during Chrono-Shift
+  if (temporalEchoStacks > 0 && p.chronoActive) {
+    p.echoFireCounter = (p.echoFireCounter || 0) + 1;
+    const echoDir = p.echoFireCounter % 2 === 0 ? 1 : -1;
+    const ea = p.aimAngle + echoDir * 0.065;
     pushBulletCapped(
       sim,
       createBullet(
         sim.nextEntityId++,
         'player',
-        p.x + cosA * 14,
-        p.y + sinA * 14,
-        cosA * bulletSpeed,
-        sinA * bulletSpeed,
-        4.5,
-        dmg,
-        color,
+        p.x + Math.cos(ea) * 14,
+        p.y + Math.sin(ea) * 14,
+        Math.cos(ea) * (bulletSpeed * 1.08),
+        Math.sin(ea) * (bulletSpeed * 1.08),
+        4,
+        baseDamage * (0.45 + 0.15 * temporalEchoStacks),
+        '#78b7ff',
         {
           bouncesLeft: ricochetStacks,
           gravityTether: tetherStacks,
-          gravityMul: tetherStacks > 0 ? 0.35 : 0.42,
-          ttlTicks: 115 + ricochetStacks * 35,
+          crit: isCrit,
+          ttlTicks: 110,
         }
       )
     );
+  }
+
+  // Horizon Cannon Overclock Synergy: periodic micro-singularity bolt!
+  if (horizonSyn) {
+    p.horizonShotCounter = (p.horizonShotCounter || 0) + 1;
+    if (p.horizonShotCounter >= 4) {
+      p.horizonShotCounter = 0;
+      const cosA = Math.cos(p.aimAngle);
+      const sinA = Math.sin(p.aimAngle);
+      pushBulletCapped(
+        sim,
+        createBullet(
+          sim.nextEntityId++,
+          'player',
+          p.x + cosA * 18,
+          p.y + sinA * 18,
+          cosA * 440,
+          sinA * 440,
+          10,
+          baseDamage * 2.1,
+          '#c47dff',
+          {
+            horizonOrb: true,
+            gravityTether: Math.max(2, tetherStacks),
+            gravityMul: 0.2,
+            crit: isCrit,
+            ttlTicks: 95,
+          }
+        )
+      );
+    }
   }
 
   p.fireCooldown = fireInterval;
@@ -457,19 +959,22 @@ function findNearestHostileTarget(sim, x, y, maxRange) {
   return bestTarget;
 }
 
-function updateOverdriveDrones(sim, playerDt, isFiring) {
+function updateOverdriveDrones(sim, playerDt, isFiring, eventsOut) {
   const p = sim.player;
   syncPlayerDrones(p);
   if (p.drones.length === 0) return;
 
-  const orbitRadius = 38;
+  const swarmMatrix = hasSynergy(p, 'syn_swarm_matrix');
+  const orbitRadius = swarmMatrix ? 42 : 38;
   const tetherStacks = getUpgradeStacks(p, 'gravity_tether');
   const ricochetStacks = getUpgradeStacks(p, 'ricochet_prism');
+  const arcStacks = getUpgradeStacks(p, 'arc_conduit');
+  const cadenceDiv = 1 + 0.18 * arcStacks + (swarmMatrix ? 0.25 : 0);
   const dmg = 11 * getPlayerDamageMultiplier(p);
 
   for (let i = 0; i < p.drones.length; i++) {
     const d = p.drones[i];
-    d.angle += 2.6 * playerDt;
+    d.angle += (swarmMatrix ? 3.2 : 2.6) * playerDt;
     d.x = p.x + Math.cos(d.angle) * orbitRadius;
     d.y = p.y + Math.sin(d.angle) * orbitRadius;
 
@@ -478,7 +983,7 @@ function updateOverdriveDrones(sim, playerDt, isFiring) {
       continue;
     }
 
-    const target = findNearestHostileTarget(sim, d.x, d.y, 520);
+    const target = findNearestHostileTarget(sim, d.x, d.y, 540);
     if (!isFiring && !target) continue;
 
     const aim = target
@@ -496,7 +1001,7 @@ function updateOverdriveDrones(sim, playerDt, isFiring) {
         Math.sin(aim) * spd,
         3.5,
         dmg,
-        '#5cff9d',
+        swarmMatrix ? '#3effb3' : '#5cff9d',
         {
           bouncesLeft: ricochetStacks,
           gravityTether: tetherStacks,
@@ -504,13 +1009,68 @@ function updateOverdriveDrones(sim, playerDt, isFiring) {
         }
       )
     );
-    d.fireCooldown = isFiring ? 16 : 24;
+    const baseCd = isFiring ? 16 : 24;
+    d.fireCooldown = Math.max(6, Math.round(baseCd / cadenceDiv));
+  }
+
+  // Swarm Matrix Overclock Synergy: periodic chained lightning between drones and nearby hostiles!
+  if (swarmMatrix) {
+    if (p.arcCooldown > 0) {
+      p.arcCooldown -= 1;
+    } else {
+      p.arcCooldown = 18;
+      const arcDmg = 15 * getPlayerDamageMultiplier(p);
+      const rangeSq = 215 * 215;
+      for (let i = 0; i < p.drones.length; i++) {
+        const d = p.drones[i];
+        let hitEnemy = null;
+        let bestSq = rangeSq;
+        for (let k = 0; k < sim.enemies.length; k++) {
+          const e = sim.enemies[k];
+          if (e.dead) continue;
+          const dx = e.x - d.x;
+          const dy = e.y - d.y;
+          const dSq = dx * dx + dy * dy;
+          if (dSq < bestSq) {
+            bestSq = dSq;
+            hitEnemy = e;
+          }
+        }
+        if (hitEnemy) {
+          damageEnemy(sim, hitEnemy, arcDmg, hitEnemy.x - d.x, hitEnemy.y - d.y, eventsOut, true);
+          eventsOut.push({
+            type: 'arc_chain',
+            x: d.x,
+            y: d.y,
+            toX: hitEnemy.x,
+            toY: hitEnemy.y,
+            color: '#3effb3',
+            id: hitEnemy.id,
+          });
+        } else if (sim.boss && !sim.boss.dead) {
+          const bdx = sim.boss.x - d.x;
+          const bdy = sim.boss.y - d.y;
+          if (bdx * bdx + bdy * bdy <= rangeSq) {
+            damageBossCore(sim, sim.boss, arcDmg, eventsOut);
+            eventsOut.push({
+              type: 'arc_chain',
+              x: d.x,
+              y: d.y,
+              toX: sim.boss.x,
+              toY: sim.boss.y,
+              color: '#3effb3',
+              id: sim.boss.id,
+            });
+          }
+        }
+      }
+    }
   }
 }
 
 function updateEnemies(sim, effDt, eventsOut) {
   const p = sim.player;
-  const speedMul = sim.difficultyConfig.bulletSpeedMul;
+  const speedMul = getEnemyBulletSpeedMul(sim);
 
   for (let i = 0; i < sim.enemies.length; i++) {
     const e = sim.enemies[i];
@@ -528,10 +1088,47 @@ function updateEnemies(sim, effDt, eventsOut) {
     const dirY = dy / dist;
     e.angle = Math.atan2(dy, dx);
 
+    // Elite Affix: PHANTOM tangential micro-blink
+    if (e.eliteAffix === 'PHANTOM' && e.spawnAnimTicks <= 0) {
+      e.affixTimer -= effDt;
+      if (e.affixTimer <= 0) {
+        e.affixTimer = 3.1;
+        const oldX = e.x;
+        const oldY = e.y;
+        const side = e.strafeDir;
+        const step = 115;
+        const candX = clamp(e.x + (-dirY * side) * step, e.radius + 24, ARENA_W - e.radius - 24);
+        const candY = clamp(e.y + (dirX * side) * step, e.radius + 24, ARENA_H - e.radius - 24);
+        const pdx = candX - p.x;
+        const pdy = candY - p.y;
+        if (pdx * pdx + pdy * pdy >= 115 * 115) {
+          e.x = candX;
+          e.y = candY;
+          eventsOut.push({
+            type: 'enemy_blink',
+            x: oldX,
+            y: oldY,
+            toX: e.x,
+            toY: e.y,
+            color: '#7df9ff',
+            id: e.id,
+          });
+        }
+      }
+    }
+
+    // Elite Affix: GRAV_BOUND light gravity tether pull on player
+    if (e.eliteAffix === 'GRAV_BOUND' && dist < 210 && dist > 30 && p.dashTicks <= 0) {
+      const pull = 125 * effDt;
+      p.vx -= dirX * pull;
+      p.vy -= dirY * pull;
+    }
+
     // Archetype steering
     let desiredVx = 0;
     let desiredVy = 0;
     let wellPull = 0.2;
+    let overrideMove = false;
 
     if (e.kind === 'swarm') {
       const weave = Math.sin(e.age * 0.09 + e.id * 1.3) * 0.52;
@@ -568,11 +1165,85 @@ function updateEnemies(sim, effDt, eventsOut) {
       desiredVx = dirX * e.speed;
       desiredVy = dirY * e.speed;
       wellPull = 0.07;
+    } else if (e.kind === 'lancer') {
+      if (e.chargeState === 'telegraph') {
+        overrideMove = true;
+        e.vx *= 0.84;
+        e.vy *= 0.84;
+        e.angle = e.chargeAngle;
+        e.chargeTicks -= sim.timeScale;
+        if (e.chargeTicks <= 0) {
+          e.chargeState = 'dash';
+          e.chargeTicks = 22;
+          const dashSpd = e.speed * 4.35;
+          e.vx = e.chargeDirX * dashSpd;
+          e.vy = e.chargeDirY * dashSpd;
+        }
+      } else if (e.chargeState === 'dash') {
+        overrideMove = true;
+        wellPull = 0.05;
+        e.angle = e.chargeAngle;
+        e.chargeTicks -= sim.timeScale;
+        if (Math.floor(e.chargeTicks) % 8 === 0 && e.chargeTicks > 2) {
+          // Drop trailing plasma spark during charge
+          pushBulletCapped(
+            sim,
+            createBullet(
+              sim.nextEntityId++,
+              'enemy',
+              e.x,
+              e.y,
+              -e.chargeDirX * 85 * speedMul,
+              -e.chargeDirY * 85 * speedMul,
+              4,
+              1,
+              '#ff7b39',
+              { gravityMul: 0.6, ttlTicks: 150 }
+            )
+          );
+        }
+        if (e.chargeTicks <= 0) {
+          e.chargeState = 'idle';
+          e.specialTimer = e.specialInterval;
+        }
+      } else {
+        const strafeX = -dirY * e.strafeDir;
+        const strafeY = dirX * e.strafeDir;
+        const radial = dist < 210 ? -0.35 : (dist > 360 ? 0.75 : 0.25);
+        desiredVx = (dirX * radial + strafeX * 0.75) * e.speed;
+        desiredVy = (dirY * radial + strafeY * 0.75) * e.speed;
+        wellPull = 0.18;
+      }
+    } else if (e.kind === 'prism') {
+      const strafeX = -dirY * e.strafeDir;
+      const strafeY = dirX * e.strafeDir;
+      const radial = dist < 250 ? -0.55 : (dist > 410 ? 0.65 : 0.05);
+      desiredVx = (dirX * radial + strafeX * 0.85) * e.speed;
+      desiredVy = (dirY * radial + strafeY * 0.85) * e.speed;
+      wellPull = 0.15;
+    } else if (e.kind === 'leech') {
+      const strafeX = -dirY * e.strafeDir;
+      const strafeY = dirX * e.strafeDir;
+      const radial = dist < 135 ? -0.25 : (dist > 220 ? 0.85 : 0.15);
+      desiredVx = (dirX * radial + strafeX * 0.75) * e.speed;
+      desiredVy = (dirY * radial + strafeY * 0.75) * e.speed;
+      wellPull = 0.2;
+
+      // Leech slowing tether aura chills player inside radius
+      const auraR = e.auraRadius || 195;
+      if (distSq <= auraR * auraR) {
+        p.slowedFactor = Math.min(p.slowedFactor, 0.68);
+        if (!p.chronoActive && p.chrono > 0) {
+          p.chrono = Math.max(0, p.chrono - 3.2 * effDt);
+        }
+      }
     }
 
-    const blend = Math.min(1, effDt * 4.5);
-    e.vx += (desiredVx - e.vx) * blend;
-    e.vy += (desiredVy - e.vy) * blend;
+    if (!overrideMove) {
+      const blend = Math.min(1, effDt * 4.5);
+      e.vx += (desiredVx - e.vx) * blend;
+      e.vy += (desiredVy - e.vy) * blend;
+    }
 
     if (sim.wells.length > 0 && wellPull > 0) {
       applyGravityWells(e, sim.wells, effDt, wellPull);
@@ -585,31 +1256,42 @@ function updateEnemies(sim, effDt, eventsOut) {
     e.y = clamped.y;
     if (clamped.hitWall) {
       e.strafeDir = -e.strafeDir;
+      if (e.kind === 'lancer' && e.chargeState === 'dash') {
+        e.chargeState = 'idle';
+        e.specialTimer = e.specialInterval * 0.85;
+      }
     }
 
     // Archetype attacks
     if (e.spawnAnimTicks > 0) continue;
 
+    const overchargedExtra = e.eliteAffix === 'OVERCHARGED' ? 1 : 0;
     e.fireTimer -= effDt;
+
     if (e.kind === 'swarm' && e.fireTimer <= 0) {
       e.fireTimer = e.fireInterval;
       if (dist > 110) {
         const spd = 255 * speedMul;
-        pushBulletCapped(
-          sim,
-          createBullet(
-            sim.nextEntityId++,
-            'enemy',
-            e.x + dirX * (e.radius + 4),
-            e.y + dirY * (e.radius + 4),
-            dirX * spd,
-            dirY * spd,
-            4.5,
-            1,
-            '#ff4f8b',
-            { gravityMul: 0.95 }
-          )
-        );
+        const shotCount = 1 + overchargedExtra * 2;
+        const half = (shotCount - 1) * 0.5;
+        for (let s = 0; s < shotCount; s++) {
+          const a = e.angle + (s - half) * 0.2;
+          pushBulletCapped(
+            sim,
+            createBullet(
+              sim.nextEntityId++,
+              'enemy',
+              e.x + Math.cos(a) * (e.radius + 4),
+              e.y + Math.sin(a) * (e.radius + 4),
+              Math.cos(a) * spd,
+              Math.sin(a) * spd,
+              4.5,
+              1,
+              '#ff4f8b',
+              { gravityMul: 0.95 }
+            )
+          );
+        }
       }
     } else if (e.kind === 'sniper') {
       e.specialTimer -= effDt;
@@ -634,8 +1316,9 @@ function updateEnemies(sim, effDt, eventsOut) {
       if (e.fireTimer <= 0) {
         e.fireTimer = e.fireInterval;
         const spd = 225 * speedMul;
-        for (let k = -1; k <= 1; k++) {
-          const a = e.angle + k * 0.24;
+        const span = 1 + overchargedExtra;
+        for (let k = -span; k <= span; k++) {
+          const a = e.angle + k * 0.22;
           pushBulletCapped(
             sim,
             createBullet(
@@ -703,7 +1386,7 @@ function updateEnemies(sim, effDt, eventsOut) {
       }
     } else if (e.kind === 'juggernaut' && e.fireTimer <= 0) {
       e.fireTimer = e.fireInterval;
-      const count = sim.wave >= 5 ? 16 : 12;
+      const count = (sim.wave >= 5 ? 16 : 12) + overchargedExtra * 4;
       const offset = (e.burstPhase % 2) * (Math.PI / count);
       e.burstPhase += 1;
       const spd = 195 * speedMul;
@@ -725,8 +1408,271 @@ function updateEnemies(sim, effDt, eventsOut) {
           )
         );
       }
+    } else if (e.kind === 'lancer') {
+      if (e.chargeState === 'idle') {
+        e.specialTimer -= effDt;
+        if (e.specialTimer <= 0 && dist < 560) {
+          e.chargeState = 'telegraph';
+          e.chargeTicks = 32;
+          e.chargeDirX = dirX;
+          e.chargeDirY = dirY;
+          e.chargeAngle = e.angle;
+          eventsOut.push({
+            type: 'enemy_telegraph',
+            x: e.x,
+            y: e.y,
+            value: e.chargeAngle,
+            color: '#ff7b39',
+            id: e.id,
+          });
+        } else if (e.fireTimer <= 0) {
+          e.fireTimer = e.fireInterval;
+          const spd = 275 * speedMul;
+          pushBulletCapped(
+            sim,
+            createBullet(
+              sim.nextEntityId++,
+              'enemy',
+              e.x + dirX * (e.radius + 4),
+              e.y + dirY * (e.radius + 4),
+              dirX * spd,
+              dirY * spd,
+              4.5,
+              1,
+              '#ff7b39',
+              { gravityMul: 0.65 }
+            )
+          );
+        }
+      }
+    } else if (e.kind === 'prism' && e.fireTimer <= 0) {
+      e.fireTimer = e.fireInterval;
+      const spd = 215 * speedMul;
+      const bolts = 1 + overchargedExtra;
+      for (let k = 0; k < bolts; k++) {
+        const a = e.angle + (k - (bolts - 1) * 0.5) * 0.25;
+        pushBulletCapped(
+          sim,
+          createBullet(
+            sim.nextEntityId++,
+            'enemy',
+            e.x + Math.cos(a) * (e.radius + 5),
+            e.y + Math.sin(a) * (e.radius + 5),
+            Math.cos(a) * spd,
+            Math.sin(a) * spd,
+            6,
+            1,
+            '#6ef7ff',
+            {
+              prismSplit: true,
+              prismSplitGen: 0,
+              prismSplitTicks: 38,
+              gravityMul: 0.75,
+              ttlTicks: 260,
+            }
+          )
+        );
+      }
+    } else if (e.kind === 'leech' && e.fireTimer <= 0) {
+      e.fireTimer = e.fireInterval;
+      const spd = 195 * speedMul;
+      const fanCount = 3 + overchargedExtra * 2;
+      const half = (fanCount - 1) * 0.5;
+      for (let k = 0; k < fanCount; k++) {
+        const a = e.angle + (k - half) * 0.26;
+        pushBulletCapped(
+          sim,
+          createBullet(
+            sim.nextEntityId++,
+            'enemy',
+            e.x + Math.cos(a) * (e.radius + 4),
+            e.y + Math.sin(a) * (e.radius + 4),
+            Math.cos(a) * spd,
+            Math.sin(a) * spd,
+            5,
+            1,
+            '#c652ff',
+            { gravityMul: 1.05, ttlTicks: 300 }
+          )
+        );
+      }
     }
   }
+}
+
+function spawnBiomeHazard(sim, eventsOut) {
+  const hazardKind = sim.biome?.hazard || 'gravity_surge';
+  const p = sim.player;
+
+  if (hazardKind === 'gravity_surge') {
+    if (sim.wave < 2) return;
+    const angle = sim.prng.range(0, TWO_PI);
+    const dist = sim.prng.range(185, 310);
+    const wx = clamp(p.x + Math.cos(angle) * dist, 150, ARENA_W - 150);
+    const wy = clamp(p.y + Math.sin(angle) * dist, 120, ARENA_H - 120);
+    const sign = sim.prng.next() < 0.5 ? 1 : -1;
+    const well = createGravityWell(sim.nextEntityId++, wx, wy, 920, 170, sign, 300);
+    pushWellCapped(sim, well);
+    eventsOut.push({
+      type: 'well_spawn',
+      x: well.x,
+      y: well.y,
+      value: well.sign,
+      color: well.color,
+      id: well.id,
+    });
+    return;
+  }
+
+  let kind = 'solar_flare';
+  if (hazardKind === 'solar_flare') {
+    kind = 'solar_flare';
+  } else if (hazardKind === 'phase_rifts') {
+    kind = 'phase_rift';
+  } else if (hazardKind === 'temporal_drift') {
+    kind = 'temporal_drift';
+  } else if (hazardKind === 'binary_collapse') {
+    const roll = sim.prng.int(0, 2);
+    kind = roll === 0 ? 'solar_flare' : (roll === 1 ? 'phase_rift' : 'temporal_drift');
+  }
+
+  if (kind === 'solar_flare') {
+    const horizontal = sim.prng.next() < 0.55;
+    const x = horizontal ? ARENA_W * 0.5 : clamp(p.x + sim.prng.range(-180, 180), 160, ARENA_W - 160);
+    const y = horizontal ? clamp(p.y + sim.prng.range(-140, 140), 120, ARENA_H - 120) : ARENA_H * 0.5;
+    const angle = horizontal
+      ? sim.prng.range(-0.18, 0.18)
+      : Math.PI * 0.5 + sim.prng.range(-0.18, 0.18);
+    const hz = createHazard(sim.nextEntityId++, 'solar_flare', x, y, angle, 0, 52, 68, 72);
+    pushHazardCapped(sim, hz);
+  } else if (kind === 'phase_rift') {
+    const a = sim.prng.range(0, TWO_PI);
+    const dist = sim.prng.range(180, 320);
+    const x = clamp(p.x + Math.cos(a) * dist, 130, ARENA_W - 130);
+    const y = clamp(p.y + Math.sin(a) * dist, 110, ARENA_H - 110);
+    const hz = createHazard(sim.nextEntityId++, 'phase_rift', x, y, 0, 66, 0, 48, 220);
+    pushHazardCapped(sim, hz);
+  } else {
+    const a = sim.prng.range(0, TWO_PI);
+    const dist = sim.prng.range(140, 290);
+    const x = clamp(p.x + Math.cos(a) * dist, 150, ARENA_W - 150);
+    const y = clamp(p.y + Math.sin(a) * dist, 130, ARENA_H - 130);
+    const hz = createHazard(sim.nextEntityId++, 'temporal_drift', x, y, 0, 132, 0, 40, 260);
+    pushHazardCapped(sim, hz);
+  }
+}
+
+function updateBiomeHazards(sim, effDt, eventsOut) {
+  if (!Array.isArray(sim.hazards)) {
+    sim.hazards = [];
+  }
+
+  // Spawn periodic biome hazards on wave 2+ while combat is active
+  if (sim.wave >= 2 && !sim._waveCleared) {
+    sim.hazardTimer -= effDt;
+    if (sim.hazardTimer <= 0) {
+      const loopRed = Math.min(2.2, (sim.loopCount - 1) * 0.6);
+      sim.hazardTimer = Math.max(3.0, 6.2 - loopRed);
+      spawnBiomeHazard(sim, eventsOut);
+    }
+  }
+
+  if (sim.hazards.length === 0) return;
+
+  const p = sim.player;
+  const grazeRadius = getPlayerGrazeRadius(p);
+  const speedMul = getEnemyBulletSpeedMul(sim);
+
+  for (let i = 0; i < sim.hazards.length; i++) {
+    const hz = sim.hazards[i];
+    if (hz.dead) continue;
+    hz.age += sim.timeScale;
+
+    if (hz.state === 'telegraph') {
+      hz.telegraphTicks -= sim.timeScale;
+      hz.timer = Math.max(0, hz.telegraphTicks);
+      if (hz.telegraphTicks <= 0) {
+        hz.state = 'active';
+        hz.timer = hz.activeTicks;
+        hz.maxTimer = hz.maxActiveTicks;
+        if (hz.kind === 'solar_flare') {
+          sim.shakeIntensity = Math.max(sim.shakeIntensity, 6);
+          eventsOut.push({
+            type: 'solar_flare',
+            x: hz.x,
+            y: hz.y,
+            value: hz.angle,
+            color: hz.color,
+            intensity: 1.4,
+            id: hz.id,
+          });
+        } else if (hz.kind === 'phase_rift') {
+          // Trigger opening shimmer pulse immediately when rift tears open
+          hz.pulseTimer = 54;
+        }
+      }
+      continue;
+    }
+
+    // Active hazard tick
+    hz.activeTicks -= sim.timeScale;
+    hz.timer = Math.max(0, hz.activeTicks);
+    if (hz.activeTicks <= 0) {
+      hz.dead = true;
+      continue;
+    }
+
+    if (hz.kind === 'solar_flare') {
+      const distSq = pointToSegmentDistSq(p.x, p.y, hz.x1, hz.y1, hz.x2, hz.y2);
+      const hitR = PLAYER_RADIUS + hz.width * 0.42;
+      const grazeR = grazeRadius + hz.width * 0.46;
+      if (distSq <= hitR * hitR) {
+        if (p.invulnTicks <= 0) {
+          damagePlayer(sim, 1, p.x, p.y, eventsOut);
+        } else if (!hz.grazed) {
+          hz.grazed = true;
+          handlePlayerGraze(sim, p.x, p.y, eventsOut);
+        }
+      } else if (!hz.grazed && distSq <= grazeR * grazeR) {
+        hz.grazed = true;
+        handlePlayerGraze(sim, p.x, p.y, eventsOut);
+      }
+    } else if (hz.kind === 'phase_rift') {
+      hz.pulseTimer += sim.timeScale;
+      if (hz.pulseTimer >= 54) {
+        hz.pulseTimer -= 54;
+        const count = 6;
+        const offset = (hz.age * 0.05) % TWO_PI;
+        const spd = 195 * speedMul;
+        for (let k = 0; k < count; k++) {
+          const a = offset + (k * TWO_PI) / count;
+          pushBulletCapped(
+            sim,
+            createBullet(
+              sim.nextEntityId++,
+              'enemy',
+              hz.x + Math.cos(a) * 18,
+              hz.y + Math.sin(a) * 18,
+              Math.cos(a) * spd,
+              Math.sin(a) * spd,
+              4.5,
+              1,
+              '#2ef2b8',
+              { gravityMul: 0.75, ttlTicks: 220 }
+            )
+          );
+        }
+      }
+    } else if (hz.kind === 'temporal_drift') {
+      const dx = p.x - hz.x;
+      const dy = p.y - hz.y;
+      if (dx * dx + dy * dy <= hz.radius * hz.radius) {
+        p.slowedFactor = Math.min(p.slowedFactor, 0.72);
+      }
+    }
+  }
+
+  compactInPlace(sim.hazards);
 }
 
 function findLaserOwner(sim, ownerId) {
@@ -742,8 +1688,10 @@ function findLaserOwner(sim, ownerId) {
   return null;
 }
 
-function updateLasers(sim, eventsOut) {
+function updateLasers(sim, effDt, eventsOut) {
   const p = sim.player;
+  const grazeRadius = getPlayerGrazeRadius(p);
+
   for (let i = 0; i < sim.lasers.length; i++) {
     const l = sim.lasers[i];
     if (l.dead) continue;
@@ -779,16 +1727,19 @@ function updateLasers(sim, eventsOut) {
       }
     } else if (l.state === 'active') {
       const owner = findLaserOwner(sim, l.ownerId);
+      if (l.angularVel) {
+        l.angle += l.angularVel * effDt;
+      }
       if (owner) {
         l.x1 = owner.entity.x;
         l.y1 = owner.entity.y;
-        l.x2 = l.x1 + Math.cos(l.angle) * l.length;
-        l.y2 = l.y1 + Math.sin(l.angle) * l.length;
       }
+      l.x2 = l.x1 + Math.cos(l.angle) * l.length;
+      l.y2 = l.y1 + Math.sin(l.angle) * l.length;
 
       const distSq = pointToSegmentDistSq(p.x, p.y, l.x1, l.y1, l.x2, l.y2);
       const hitR = PLAYER_RADIUS + l.width * 0.45;
-      const grazeR = PLAYER_GRAZE_RADIUS + l.width * 0.5;
+      const grazeR = grazeRadius + l.width * 0.5;
       if (distSq <= hitR * hitR) {
         if (p.invulnTicks <= 0) {
           damagePlayer(sim, l.damage || 1, p.x, p.y, eventsOut);
@@ -816,20 +1767,9 @@ function updateLasers(sim, eventsOut) {
 }
 
 function applyGravityTetherHoming(sim, b, bDt, enemyCount, queryBuf) {
-  let nearWell = false;
-  for (let w = 0; w < sim.wells.length; w++) {
-    const well = sim.wells[w];
-    if (well.dead) continue;
-    const dx = well.x - b.x;
-    const dy = well.y - b.y;
-    const r = well.radius * 1.45;
-    if (dx * dx + dy * dy <= r * r) {
-      nearWell = true;
-      break;
-    }
-  }
-
-  const searchR = nearWell ? 330 : 210;
+  const nearWell = isNearAnyWell(sim, b.x, b.y, 1.45);
+  const anchorBonus = (b.voidAnchor || 0) * 45;
+  const searchR = (nearWell ? 330 : 210) + anchorBonus;
   let bestTarget = null;
   let bestDistSq = searchR * searchR;
 
@@ -887,15 +1827,35 @@ function applyGravityTetherHoming(sim, b, bDt, enemyCount, queryBuf) {
   b.vy = Math.sin(nextAngle) * speed;
 }
 
-function updateBulletsAndPopulateGrid(sim, effDt) {
+function updateBulletsAndPopulateGrid(sim, effDt, eventsOut) {
   const p = sim.player;
   const grid = sim.grid;
   const queryBuf = sim._queryBuf;
   const enemyCount = sim.enemies.length;
-  const maxEnemySpeed = 620 * sim.difficultyConfig.bulletSpeedMul;
+  const maxEnemySpeed = 620 * getEnemyBulletSpeedMul(sim);
   const maxEnemySpeedSq = maxEnemySpeed * maxEnemySpeed;
-  const maxPlayerSpeed = 960;
+  const maxPlayerSpeed = 1080;
   const maxPlayerSpeedSq = maxPlayerSpeed * maxPlayerSpeed;
+
+  // Check if any temporal_drift or phase_rift hazards are active (fast-path zero cost when absent)
+  const driftZones = sim._driftZonesBuf;
+  const riftZones = sim._riftZonesBuf;
+  driftZones.length = 0;
+  riftZones.length = 0;
+  if (Array.isArray(sim.hazards)) {
+    for (let i = 0; i < sim.hazards.length; i++) {
+      const hz = sim.hazards[i];
+      if (!hz.dead && hz.state === 'active') {
+        if (hz.kind === 'temporal_drift') {
+          driftZones.push(hz);
+        } else if (hz.kind === 'phase_rift') {
+          riftZones.push(hz);
+        }
+      }
+    }
+  }
+  const hasDrifts = driftZones.length > 0;
+  const hasRifts = riftZones.length > 0;
 
   // Populate spatial hash with final enemy positions for this tick
   grid.clear();
@@ -914,7 +1874,7 @@ function updateBulletsAndPopulateGrid(sim, effDt) {
     if (b.dead) continue;
 
     const isPlayer = b.owner === 'player';
-    const bDt = isPlayer ? playerBulletDt : effDt;
+    let bDt = isPlayer ? playerBulletDt : effDt;
     const tickStep = isPlayer ? 1 : sim.timeScale;
 
     b.prevX = b.x;
@@ -923,6 +1883,9 @@ function updateBulletsAndPopulateGrid(sim, effDt) {
     if (b.ttlTicks !== undefined) {
       b.ttlTicks -= tickStep;
       if (b.ttlTicks <= 0) {
+        if (isPlayer && b.horizonOrb) {
+          triggerHorizonDetonation(sim, b.x, b.y, b.damage * 0.75, eventsOut);
+        }
         b.dead = true;
         continue;
       }
@@ -934,12 +1897,94 @@ function updateBulletsAndPopulateGrid(sim, effDt) {
       continue;
     }
 
+    // Enemy Prism-Splitting crystal orb shatters mid-flight into a 3-way angular prism fan!
+    if (!isPlayer && b.prismSplit && b.prismSplitGen === 0) {
+      b.prismSplitTicks -= tickStep;
+      if (b.prismSplitTicks <= 0) {
+        b.dead = true;
+        const baseAngle = Math.atan2(b.vy, b.vx);
+        const spd = Math.sqrt(b.vx * b.vx + b.vy * b.vy) * 1.12;
+        for (let s = -1; s <= 1; s++) {
+          const a = baseAngle + s * 0.42;
+          pushBulletCapped(
+            sim,
+            createBullet(
+              sim.nextEntityId++,
+              'enemy',
+              b.x,
+              b.y,
+              Math.cos(a) * spd,
+              Math.sin(a) * spd,
+              4.5,
+              1,
+              '#9ef7ff',
+              { prismSplit: false, prismSplitGen: 1, gravityMul: 0.75, ttlTicks: 220 }
+            )
+          );
+        }
+        continue;
+      }
+    }
+
+    // Horizon Cannon micro-singularity pulls nearby enemies in flight
+    if (isPlayer && b.horizonOrb) {
+      grid.query(b.x, b.y, 155, queryBuf);
+      for (let q = 0; q < queryBuf.length; q++) {
+        const eid = queryBuf[q];
+        if (eid >= enemyCount) continue;
+        const e = sim.enemies[eid];
+        if (!e || e.dead) continue;
+        const dx = b.x - e.x;
+        const dy = b.y - e.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq > 16 && dSq < 155 * 155) {
+          const inv = 1 / Math.sqrt(dSq);
+          e.vx += dx * inv * 320 * bDt;
+          e.vy += dy * inv * 320 * bDt;
+        }
+      }
+    }
+
     if (b.gravityAffected !== false && sim.wells.length > 0) {
       applyGravityWells(b, sim.wells, bDt, b.gravityMul !== undefined ? b.gravityMul : 1.0);
     }
 
     if (isPlayer && b.gravityTether > 0) {
       applyGravityTetherHoming(sim, b, bDt, enemyCount, queryBuf);
+    }
+
+    // Temporal Drift frost bubbles chill enemy projectiles inside
+    if (!isPlayer && hasDrifts) {
+      for (let d = 0; d < driftZones.length; d++) {
+        const hz = driftZones[d];
+        const dx = b.x - hz.x;
+        const dy = b.y - hz.y;
+        if (dx * dx + dy * dy <= hz.radius * hz.radius) {
+          bDt *= 0.74;
+          break;
+        }
+      }
+    }
+
+    // Phase Rift tears warp/teleport passing projectiles forward once
+    if (hasRifts && !b.phaseWarped && b.age > 6) {
+      for (let rIdx = 0; rIdx < riftZones.length; rIdx++) {
+        const hz = riftZones[rIdx];
+        const dx = b.x - hz.x;
+        const dy = b.y - hz.y;
+        const r = hz.radius * 0.75;
+        if (dx * dx + dy * dy <= r * r) {
+          const spd = Math.sqrt(b.vx * b.vx + b.vy * b.vy);
+          if (spd > 1) {
+            b.phaseWarped = true;
+            b.x += (b.vx / spd) * 58;
+            b.y += (b.vy / spd) * 58;
+            b.vx *= 1.12;
+            b.vy *= 1.12;
+          }
+          break;
+        }
+      }
     }
 
     // Clamp bullet velocity to prevent slingshot tunneling
@@ -983,6 +2028,38 @@ function updateBulletsAndPopulateGrid(sim, effDt) {
         b.vx *= 1.06;
         b.vy *= 1.06;
         b.color = '#ffea5c';
+        b.lastHitId = -1;
+
+        // Prism Annihilator Synergy: wall ricochets refract into twin angled shards!
+        if (isPlayer && b.prismBeam && b.prismSplitGen < 1) {
+          const baseA = Math.atan2(b.vy, b.vx);
+          const spd = Math.sqrt(b.vx * b.vx + b.vy * b.vy);
+          for (let s = -1; s <= 1; s += 2) {
+            const sa = baseA + s * 0.28;
+            pushBulletCapped(
+              sim,
+              createBullet(
+                sim.nextEntityId++,
+                'player',
+                b.x,
+                b.y,
+                Math.cos(sa) * spd,
+                Math.sin(sa) * spd,
+                3.8,
+                b.damage * 0.65,
+                '#fff066',
+                {
+                  pierce: false,
+                  bouncesLeft: 0,
+                  prismBeam: false,
+                  prismSplitGen: 1,
+                  gravityTether: b.gravityTether,
+                  ttlTicks: 85,
+                }
+              )
+            );
+          }
+        }
       }
     } else if (
       b.x < -36 ||
@@ -1005,6 +2082,7 @@ function resolveCollisions(sim, enemyCount, eventsOut) {
   const grid = sim.grid;
   const queryBuf = sim._queryBuf;
   const bulletCount = sim.bullets.length;
+  const grazeRadius = getPlayerGrazeRadius(p);
 
   // 1. Player projectiles vs enemies, boss pylons & boss core
   for (let j = 0; j < bulletCount; j++) {
@@ -1016,19 +2094,34 @@ function resolveCollisions(sim, enemyCount, eventsOut) {
 
     let wakeHitAny = false;
     const bRadius = b.radius || 4;
-    grid.query(b.x, b.y, bRadius + 30, queryBuf);
+    grid.query(b.x, b.y, bRadius + 34, queryBuf);
 
     for (let k = 0; k < queryBuf.length; k++) {
       const id = queryBuf[k];
       if (id >= enemyCount) continue;
       const e = sim.enemies[id];
       if (!e || e.dead) continue;
+      if (b.lastHitId === e.id && !isWake) continue;
       if (circleIntersects(b.x, b.y, bRadius, e.x, e.y, e.radius)) {
-        damageEnemy(sim, e, b.damage, b.vx, b.vy, eventsOut);
-        wakeHitAny = true;
-        if (!b.pierce) {
+        damageEnemy(sim, e, b.damage, b.vx, b.vy, eventsOut, isWake);
+        if (b.crit) {
+          p.critHits = (p.critHits || 0) + 1;
+          eventsOut.push({ type: 'crit_hit', x: e.x, y: e.y, value: b.damage, color: '#fff066' });
+        }
+        if (b.horizonOrb) {
+          triggerHorizonDetonation(sim, b.x, b.y, b.damage * 0.7, eventsOut);
           b.dead = true;
           break;
+        }
+        wakeHitAny = true;
+        if (!b.pierce) {
+          if (b.pierceLeft > 0) {
+            b.pierceLeft -= 1;
+            b.lastHitId = e.id;
+          } else {
+            b.dead = true;
+            break;
+          }
         }
       }
     }
@@ -1038,21 +2131,53 @@ function resolveCollisions(sim, enemyCount, eventsOut) {
       for (let m = 0; m < sim.boss.pylons.length; m++) {
         const py = sim.boss.pylons[m];
         if (!py.alive || py.dead) continue;
+        if (b.lastHitId === py.id && !isWake) continue;
         if (circleIntersects(b.x, b.y, bRadius, py.x, py.y, py.radius)) {
           damageBossPylon(sim, sim.boss, py, b.damage, eventsOut);
-          wakeHitAny = true;
-          if (!b.pierce) {
+          if (b.crit) {
+            p.critHits = (p.critHits || 0) + 1;
+            eventsOut.push({ type: 'crit_hit', x: py.x, y: py.y, value: b.damage, color: '#fff066' });
+          }
+          if (b.horizonOrb) {
+            triggerHorizonDetonation(sim, b.x, b.y, b.damage * 0.7, eventsOut);
             b.dead = true;
             break;
           }
-        }
-      }
-      if (!b.dead && sim.boss && !sim.boss.dead) {
-        if (circleIntersects(b.x, b.y, bRadius, sim.boss.x, sim.boss.y, sim.boss.radius)) {
-          damageBossCore(sim, sim.boss, b.damage, eventsOut);
           wakeHitAny = true;
           if (!b.pierce) {
+            if (b.pierceLeft > 0) {
+              b.pierceLeft -= 1;
+              b.lastHitId = py.id;
+            } else {
+              b.dead = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!b.dead && sim.boss && !sim.boss.dead && b.lastHitId !== sim.boss.id) {
+        if (circleIntersects(b.x, b.y, bRadius, sim.boss.x, sim.boss.y, sim.boss.radius)) {
+          damageBossCore(sim, sim.boss, b.damage, eventsOut);
+          if (b.crit) {
+            p.critHits = (p.critHits || 0) + 1;
+            eventsOut.push({
+              type: 'crit_hit',
+              x: sim.boss ? sim.boss.x : b.x,
+              y: sim.boss ? sim.boss.y : b.y,
+              value: b.damage,
+              color: '#fff066',
+            });
+          }
+          if (b.horizonOrb) {
+            triggerHorizonDetonation(sim, b.x, b.y, b.damage * 0.7, eventsOut);
             b.dead = true;
+          } else {
+            wakeHitAny = true;
+            if (!b.pierce) {
+              b.dead = true;
+            } else if (sim.boss) {
+              b.lastHitId = sim.boss.id;
+            }
           }
         }
       }
@@ -1066,7 +2191,7 @@ function resolveCollisions(sim, enemyCount, eventsOut) {
   // 2. Enemy bullets & enemies vs Player (Graze + Direct Hit)
   if (sim.status !== 'playing' || p.dead) return;
 
-  grid.query(p.x, p.y, PLAYER_GRAZE_RADIUS + 34, queryBuf);
+  grid.query(p.x, p.y, grazeRadius + 36, queryBuf);
   for (let k = 0; k < queryBuf.length; k++) {
     const id = queryBuf[k];
     if (id < enemyCount) {
@@ -1074,7 +2199,6 @@ function resolveCollisions(sim, enemyCount, eventsOut) {
       if (!e || e.dead) continue;
       if (circleIntersects(p.x, p.y, PLAYER_RADIUS, e.x, e.y, e.radius)) {
         damagePlayer(sim, 1, e.x, e.y, eventsOut);
-        // Gentle knockback separation
         const n = normalizeVec(e.x - p.x, e.y - p.y);
         e.vx += n.x * 160;
         e.vy += n.y * 160;
@@ -1094,7 +2218,7 @@ function resolveCollisions(sim, enemyCount, eventsOut) {
           b.grazed = true;
           handlePlayerGraze(sim, b.x, b.y, eventsOut);
         }
-      } else if (!b.grazed && circleIntersects(p.x, p.y, PLAYER_GRAZE_RADIUS, b.x, b.y, bRadius)) {
+      } else if (!b.grazed && circleIntersects(p.x, p.y, grazeRadius, b.x, b.y, bRadius)) {
         b.grazed = true;
         handlePlayerGraze(sim, b.x, b.y, eventsOut);
       }
@@ -1121,11 +2245,15 @@ function resolveCollisions(sim, enemyCount, eventsOut) {
 
 function updateShards(sim, eventsOut) {
   const p = sim.player;
-  const magnetRadius = p.chronoActive || sim._waveCleared ? 1600 : 210;
+  const magnetMul = getPlayerShardMagnetMultiplier(p);
+  const magnetRadius = p.chronoActive || sim._waveCleared ? 1600 : 210 * magnetMul;
   const magnetSq = magnetRadius * magnetRadius;
   const pickupR = PLAYER_RADIUS + 14;
   const pickupSq = pickupR * pickupR;
   const chronoGainMul = getChronoGainMultiplier(p);
+  const chronoCap = p.chronoMax || CHRONO_MAX;
+  const shardAscBonus = 1 + 0.15 * getAscensionStacks(p, 'asc_singularity_score');
+  const scoreMul = getTotalScoreMul(sim) * shardAscBonus;
 
   for (let i = 0; i < sim.shards.length; i++) {
     const s = sim.shards[i];
@@ -1144,9 +2272,9 @@ function updateShards(sim, eventsOut) {
 
     if (dSq <= pickupSq) {
       s.dead = true;
-      const award = Math.round(s.value * getComboMultiplier(p.combo) * sim.difficultyConfig.scoreMul);
+      const award = Math.round(s.value * getComboMultiplier(p.combo) * scoreMul);
       sim.score += award;
-      p.chrono = Math.min(CHRONO_MAX, p.chrono + 1.5 * chronoGainMul);
+      p.chrono = Math.min(chronoCap, p.chrono + 1.5 * chronoGainMul);
       if (p.combo > 0) {
         p.comboTimer = Math.max(p.comboTimer, 3.2);
       }
@@ -1162,7 +2290,7 @@ function updateShards(sim, eventsOut) {
     if (s.magnetized || dSq <= magnetSq) {
       s.magnetized = true;
       const dist = Math.sqrt(dSq) || 1;
-      const pullSpeed = 540 + (sim._waveCleared ? 240 : 0);
+      const pullSpeed = 540 + (sim._waveCleared ? 240 : 0) + (magnetMul - 1) * 90;
       s.vx += ((dx / dist) * pullSpeed - s.vx) * 0.25;
       s.vy += ((dy / dist) * pullSpeed - s.vy) * 0.25;
     } else {
@@ -1180,10 +2308,25 @@ function updateShards(sim, eventsOut) {
   compactInPlace(sim.shards);
 }
 
+function openUpgradeDraft(sim, eventsOut) {
+  const p = sim.player;
+  p.chronoActive = false;
+  sim.timeScale = 1.0;
+  sim.pendingUpgrades = rollUpgradeChoices(sim.prng, p.upgrades, 3, buildRollOptions(sim));
+  sim.status = 'upgrade_draft';
+  eventsOut.push({
+    type: 'upgrade_offer',
+    x: p.x,
+    y: p.y,
+    value: sim.wave,
+  });
+}
+
 export function createSimulation({ seed = 1337, difficulty = 'standard', mode = 'arcade' } = {}) {
   const normalizedSeed = (seed === undefined || seed === null ? 1337 : seed) >>> 0;
   const diffKey = DIFFICULTIES[difficulty] ? difficulty : 'standard';
   const difficultyConfig = DIFFICULTIES[diffKey];
+  const player = createPlayer(difficultyConfig);
 
   const sim = {
     seed: normalizedSeed,
@@ -1196,13 +2339,20 @@ export function createSimulation({ seed = 1337, difficulty = 'standard', mode = 
     status: 'playing',
     prng: createPRNG(normalizedSeed),
     grid: new SpatialHashGrid(SPATIAL_CELL_SIZE),
-    player: createPlayer(difficultyConfig),
+    player,
     enemies: [],
     bullets: [],
     wells: [],
     shards: [],
     lasers: [],
+    hazards: [],
     boss: null,
+    biome: null,
+    biomeIndex: 0,
+    loopCount: 1,
+    sectorInBiome: 1,
+    activeMutator: null,
+    hazardTimer: 5.5,
     wave: 0,
     waveTitle: '',
     wavePendingSpawns: [],
@@ -1210,22 +2360,36 @@ export function createSimulation({ seed = 1337, difficulty = 'standard', mode = 
     kills: 0,
     score: 0,
     combo: 0,
+    rerolls: player.rerolls,
+    banishes: player.banishes,
+    activeSynergies: player.synergies,
+    activePacts: player.pacts,
+    ascensionLevel: 0,
     pendingUpgrades: [],
+    pendingAnomaly: null,
+    seenAnomalyIds: [],
+    resolvedAnomalies: [],
     upgradeHistory: [],
+    draftHistory: [],
+    lastTransmission: null,
+    unlockedLoreIds: [],
     nextEntityId: 1,
     stateHash: '00000000',
     hitStopTicks: 0,
     shakeIntensity: 0,
     maxBullets: MAX_BULLETS,
+    _nextWaveEliteBonus: 0,
     _waveCleared: false,
     _wave1Announced: false,
     _queryBuf: [],
+    _driftZonesBuf: [],
+    _riftZonesBuf: [],
   };
 
   // Spawn Wave 1 immediately so frame 0 renders a live sector cleanly
   const initEvents = [];
   spawnWaveEntities(sim, 1, initEvents);
-  sim.combo = sim.player.combo;
+  syncSimMeta(sim);
   sim.stateHash = computeStateHash(sim);
   return sim;
 }
@@ -1235,6 +2399,7 @@ export function stepSimulation(sim, input, eventsOut = []) {
     return eventsOut;
   }
 
+  const eventsStartIdx = eventsOut.length;
   sim.tick += 1;
 
   // Announce wave 1 on the very first stepped tick so audio/UI/event listeners receive it
@@ -1246,6 +2411,8 @@ export function stepSimulation(sim, input, eventsOut = []) {
       y: ARENA_H * 0.5,
       value: sim.wave,
       id: sim.waveTitle,
+      biomeId: sim.biome?.id,
+      loopCount: sim.loopCount,
     });
   }
 
@@ -1253,6 +2420,11 @@ export function stepSimulation(sim, input, eventsOut = []) {
   const { buttons, aimByte, aimAngle } = quantizeInput(input, p.aimByte);
   p.aimByte = aimByte;
   p.aimAngle = aimAngle;
+
+  // Tick down active non-blocking transmission banner timer
+  if (sim.lastTransmission && sim.lastTransmission.ttlTicks > 0) {
+    sim.lastTransmission.ttlTicks -= 1;
+  }
 
   const isHitStopped = sim.hitStopTicks > 0;
   if (isHitStopped) {
@@ -1285,7 +2457,7 @@ export function stepSimulation(sim, input, eventsOut = []) {
     eventsOut.push({ type: 'chrono_end', x: p.x, y: p.y, value: p.chrono });
   }
 
-  sim.timeScale = p.chronoActive ? CHRONO_TIME_SCALE : 1.0;
+  sim.timeScale = p.chronoActive ? getPlayerChronoTimeScale(p) : 1.0;
   const hitStopMul = isHitStopped ? 0.08 : 1.0;
   const effDt = FIXED_DT * sim.timeScale * hitStopMul;
   const playerDt = FIXED_DT * (p.chronoActive ? 0.78 : 1.0) * (isHitStopped ? 0.35 : 1.0);
@@ -1315,13 +2487,17 @@ export function stepSimulation(sim, input, eventsOut = []) {
   if (buttons & INPUT_BITS.DOWN) moveY += 1;
   const moveNorm = normalizeVec(moveX, moveY);
 
+  const blinkSyn = hasSynergy(p, 'syn_blink_singularity');
+  const shroudStacks = getUpgradeStacks(p, 'aegis_shroud');
+  const kineticStacks = getUpgradeStacks(p, 'kinetic_thruster');
   const dashPressed = (buttons & INPUT_BITS.DASH) !== 0;
+
   if (dashPressed && p.dashCooldown <= 0 && p.dashTicks <= 0) {
     p.dashDirX = moveNorm.len > 0 ? moveNorm.x : Math.cos(aimAngle);
     p.dashDirY = moveNorm.len > 0 ? moveNorm.y : Math.sin(aimAngle);
     p.dashTicks = DASH_DURATION_TICKS;
     p.dashCooldown = getDashCooldownTicks(p);
-    p.invulnTicks = Math.max(p.invulnTicks, DASH_IFRAMES_TICKS);
+    p.invulnTicks = Math.max(p.invulnTicks, DASH_IFRAMES_TICKS + shroudStacks * 10);
     eventsOut.push({
       type: 'player_dash',
       x: p.x,
@@ -1329,12 +2505,17 @@ export function stepSimulation(sim, input, eventsOut = []) {
       value: aimAngle,
       intensity: 1.0,
     });
+    if (blinkSyn) {
+      triggerBlinkImplosion(sim, p.x, p.y, eventsOut);
+    }
   }
 
   const phaseCapStacks = getUpgradeStacks(p, 'phase_capacitor');
+  const speedMul = getPlayerSpeedMultiplier(p) * (p.slowedFactor || 1.0);
   if (p.dashTicks > 0) {
-    p.vx = p.dashDirX * DASH_SPEED;
-    p.vy = p.dashDirY * DASH_SPEED;
+    const dashSpd = DASH_SPEED * (1 + 0.06 * kineticStacks + (blinkSyn ? 0.14 : 0));
+    p.vx = p.dashDirX * dashSpd;
+    p.vy = p.dashDirY * dashSpd;
     p.x += p.vx * FIXED_DT;
     p.y += p.vy * FIXED_DT;
     p.dashTicks -= 1;
@@ -1362,17 +2543,26 @@ export function stepSimulation(sim, input, eventsOut = []) {
         )
       );
     }
+
+    // Blink Singularity arrival implosion
+    if (p.dashTicks === 0 && blinkSyn) {
+      const clampedArrival = clampArena(p.x, p.y, PLAYER_RADIUS);
+      triggerBlinkImplosion(sim, clampedArrival.x, clampedArrival.y, eventsOut);
+    }
   } else {
-    const targetVx = moveNorm.x * PLAYER_SPEED;
-    const targetVy = moveNorm.y * PLAYER_SPEED;
+    const moveSpeed = PLAYER_SPEED * speedMul;
+    const targetVx = moveNorm.x * moveSpeed;
+    const targetVy = moveNorm.y * moveSpeed;
     p.vx += (targetVx - p.vx) * 0.42;
     p.vy += (targetVy - p.vy) * 0.42;
 
     if (sim.wells.length > 0) {
-      applyGravityWells(p, sim.wells, playerDt, 0.28);
+      const voidAnchorStacks = getUpgradeStacks(p, 'void_anchor');
+      const wellStrength = 0.28 * Math.max(0.1, 1 - 0.35 * voidAnchorStacks);
+      applyGravityWells(p, sim.wells, playerDt, wellStrength);
     }
 
-    const maxPlayerVel = PLAYER_SPEED * 1.65;
+    const maxPlayerVel = PLAYER_SPEED * Math.max(1.0, getPlayerSpeedMultiplier(p)) * 1.65;
     const pVelSq = p.vx * p.vx + p.vy * p.vy;
     if (pVelSq > maxPlayerVel * maxPlayerVel) {
       const s = maxPlayerVel / Math.sqrt(pVelSq);
@@ -1388,12 +2578,15 @@ export function stepSimulation(sim, input, eventsOut = []) {
   p.x = pClamped.x;
   p.y = pClamped.y;
 
+  // Reset per-tick slow factor before enemies/hazards evaluate slow fields for next tick
+  p.slowedFactor = 1.0;
+
   // 4. Player Weapons & Overdrive Drones
   const isFiring = (buttons & INPUT_BITS.FIRE) !== 0;
   if (isFiring && p.fireCooldown <= 0) {
     firePlayerWeapon(sim, eventsOut);
   }
-  updateOverdriveDrones(sim, playerDt, isFiring);
+  updateOverdriveDrones(sim, playerDt, isFiring, eventsOut);
 
   // 5. Pending Wave Reinforcements
   if (sim.wavePendingSpawns.length > 0) {
@@ -1401,7 +2594,7 @@ export function stepSimulation(sim, input, eventsOut = []) {
     for (let i = 0; i < sim.wavePendingSpawns.length; i++) {
       const entry = sim.wavePendingSpawns[i];
       if (entry.spawnAtTick <= sim.tick) {
-        spawnEnemyAtSafeEdge(sim, entry.kind, sim.wave, eventsOut);
+        spawnEnemyAtSafeEdge(sim, entry.kind, sim.wave, eventsOut, entry.eliteAffix || null);
       } else {
         sim.wavePendingSpawns[write++] = entry;
       }
@@ -1423,15 +2616,16 @@ export function stepSimulation(sim, input, eventsOut = []) {
   }
   compactInPlace(sim.wells);
 
-  // 7. Enemies, Boss & Lasers
+  // 7. Enemies, Boss, Biome Hazards & Lasers
   updateEnemies(sim, effDt, eventsOut);
   if (sim.boss && !sim.boss.dead) {
     updateBoss(sim, sim.boss, effDt, eventsOut);
   }
-  updateLasers(sim, eventsOut);
+  updateBiomeHazards(sim, effDt, eventsOut);
+  updateLasers(sim, effDt, eventsOut);
 
   // 8. Bullets + SpatialHashGrid Population + Collisions
-  const enemyCount = updateBulletsAndPopulateGrid(sim, effDt);
+  const enemyCount = updateBulletsAndPopulateGrid(sim, effDt, eventsOut);
   resolveCollisions(sim, enemyCount, eventsOut);
 
   // 9. Energy Shards
@@ -1443,7 +2637,7 @@ export function stepSimulation(sim, input, eventsOut = []) {
   compactInPlace(sim.enemies);
   compactInPlace(sim.bullets);
 
-  // 11. Wave Clear & Tactical Upgrade Draft transition
+  // 11. Wave Clear -> Anomaly Event (waves 2, 5, 8, 11, 14...) OR Tactical Upgrade Draft
   if (sim.status === 'playing') {
     const sectorEmpty =
       sim.enemies.length === 0 &&
@@ -1454,7 +2648,7 @@ export function stepSimulation(sim, input, eventsOut = []) {
       if (!sim._waveCleared) {
         sim._waveCleared = true;
         sim.waveClearDelay = 30;
-        const clearBonus = Math.round(300 * sim.wave * sim.difficultyConfig.scoreMul);
+        const clearBonus = Math.round(300 * sim.wave * getTotalScoreMul(sim));
         sim.score += clearBonus;
         eventsOut.push({
           type: 'wave_clear',
@@ -1467,23 +2661,189 @@ export function stepSimulation(sim, input, eventsOut = []) {
       }
 
       if (sim._waveCleared && sim.waveClearDelay <= 0) {
-        p.chronoActive = false;
-        sim.timeScale = 1.0;
-        sim.pendingUpgrades = rollUpgradeChoices(sim.prng, p.upgrades, 3);
-        sim.status = 'upgrade_draft';
-        eventsOut.push({
-          type: 'upgrade_offer',
-          x: p.x,
-          y: p.y,
-          value: sim.wave,
-        });
+        if (sim.mode !== 'legacy' && sim.wave % 3 === 2) {
+          p.chronoActive = false;
+          sim.timeScale = 1.0;
+          const anomaly = rollAnomalyEvent(sim.prng, sim.wave, sim.seenAnomalyIds);
+          sim.pendingAnomaly = anomaly;
+          sim.status = 'anomaly_event';
+          eventsOut.push({
+            type: 'anomaly_offer',
+            x: p.x,
+            y: p.y,
+            value: sim.wave,
+            id: anomaly.id,
+            title: anomaly.title,
+          });
+        } else {
+          openUpgradeDraft(sim, eventsOut);
+        }
       }
     }
   }
 
-  sim.combo = p.combo;
+  processNarrativeEvents(sim, eventsOut, eventsStartIdx);
+  syncSimMeta(sim);
   sim.stateHash = computeStateHash(sim);
   return eventsOut;
+}
+
+export function rerollUpgradeDraft(sim, eventsOut = []) {
+  if (!sim || sim.status !== 'upgrade_draft') return false;
+  const p = sim.player;
+  if (!p || (p.rerolls || 0) <= 0) return false;
+
+  p.rerolls -= 1;
+  const prevIds = Array.isArray(sim.pendingUpgrades)
+    ? sim.pendingUpgrades.map((u) => u.id)
+    : [];
+
+  sim.pendingUpgrades = rollUpgradeChoices(
+    sim.prng,
+    p.upgrades,
+    3,
+    buildRollOptions(sim, { excludeIds: prevIds })
+  );
+
+  sim.draftHistory.push({
+    tick: sim.tick,
+    kind: DRAFT_ACTION_KINDS.REROLL,
+    index: 0,
+  });
+
+  eventsOut.push({
+    type: 'upgrade_reroll',
+    x: p.x,
+    y: p.y,
+    value: p.rerolls,
+  });
+
+  syncSimMeta(sim);
+  sim.stateHash = computeStateHash(sim);
+  return true;
+}
+
+export function banishUpgradeChoice(sim, choiceIndex, eventsOut = []) {
+  if (!sim || sim.status !== 'upgrade_draft') return false;
+  const p = sim.player;
+  if (!p || (p.banishes || 0) <= 0) return false;
+  if (!Number.isInteger(choiceIndex)) return false;
+  if (!Array.isArray(sim.pendingUpgrades) || choiceIndex < 0 || choiceIndex >= sim.pendingUpgrades.length) {
+    return false;
+  }
+
+  const target = sim.pendingUpgrades[choiceIndex];
+  if (!target || target.tier === 3 || target.isInfinite || target.maxStacks === Infinity) {
+    return false;
+  }
+
+  p.banishes -= 1;
+  if (!Array.isArray(p.banishedIds)) {
+    p.banishedIds = [];
+  }
+  if (!p.banishedIds.includes(target.id)) {
+    p.banishedIds.push(target.id);
+  }
+
+  // Replace ONLY the banished slot deterministically while keeping remaining cards intact
+  const otherIds = [];
+  for (let i = 0; i < sim.pendingUpgrades.length; i++) {
+    if (i !== choiceIndex && sim.pendingUpgrades[i]) {
+      otherIds.push(sim.pendingUpgrades[i].id);
+    }
+  }
+
+  const replacement = rollUpgradeChoices(
+    sim.prng,
+    p.upgrades,
+    1,
+    buildRollOptions(sim, {
+      omitIds: otherIds,
+      excludeIds: [target.id],
+    })
+  );
+
+  if (replacement.length > 0) {
+    sim.pendingUpgrades[choiceIndex] = replacement[0];
+  }
+
+  sim.draftHistory.push({
+    tick: sim.tick,
+    kind: DRAFT_ACTION_KINDS.BANISH,
+    index: choiceIndex,
+    id: target.id,
+  });
+
+  eventsOut.push({
+    type: 'upgrade_banish',
+    x: p.x,
+    y: p.y,
+    value: choiceIndex,
+    id: target.id,
+    color: target.accent,
+  });
+
+  syncSimMeta(sim);
+  sim.stateHash = computeStateHash(sim);
+  return true;
+}
+
+export function chooseAnomaly(sim, choiceIndex, eventsOut = []) {
+  if (!sim || sim.status !== 'anomaly_event') return false;
+  const anomaly = sim.pendingAnomaly;
+  if (!anomaly || !Array.isArray(anomaly.choices)) return false;
+  if (!Number.isInteger(choiceIndex)) return false;
+  if (choiceIndex < 0 || choiceIndex >= anomaly.choices.length) return false;
+
+  const choice = anomaly.choices[choiceIndex];
+  if (!choice) return false;
+
+  const eventsStartIdx = eventsOut.length;
+
+  if (typeof choice.apply === 'function') {
+    choice.apply(sim, eventsOut);
+  }
+
+  if (!Array.isArray(sim.seenAnomalyIds)) sim.seenAnomalyIds = [];
+  if (!sim.seenAnomalyIds.includes(anomaly.id)) {
+    sim.seenAnomalyIds.push(anomaly.id);
+  }
+  if (!Array.isArray(sim.resolvedAnomalies)) sim.resolvedAnomalies = [];
+  sim.resolvedAnomalies.push({
+    tick: sim.tick,
+    wave: sim.wave,
+    id: anomaly.id,
+    choiceId: choice.id,
+    index: choiceIndex,
+  });
+
+  sim.draftHistory.push({
+    tick: sim.tick,
+    kind: DRAFT_ACTION_KINDS.ANOMALY,
+    index: choiceIndex,
+    id: anomaly.id,
+    choiceId: choice.id,
+  });
+
+  sim.pendingAnomaly = null;
+
+  eventsOut.push({
+    type: 'anomaly_resolve',
+    x: sim.player.x,
+    y: sim.player.y,
+    value: choiceIndex,
+    id: anomaly.id,
+    choiceId: choice.id,
+    label: choice.label,
+  });
+
+  // Proceed cleanly to Tactical Upgrade Draft so the player still drafts an upgrade!
+  openUpgradeDraft(sim, eventsOut);
+
+  processNarrativeEvents(sim, eventsOut, eventsStartIdx);
+  syncSimMeta(sim);
+  sim.stateHash = computeStateHash(sim);
+  return true;
 }
 
 export function chooseUpgrade(sim, choiceIndex, eventsOut = []) {
@@ -1494,9 +2854,17 @@ export function chooseUpgrade(sim, choiceIndex, eventsOut = []) {
   const chosen = sim.pendingUpgrades[choiceIndex];
   if (!chosen) return false;
 
+  const eventsStartIdx = eventsOut.length;
   applyUpgrade(sim.player, chosen.id);
+
   sim.upgradeHistory.push({
     tick: sim.tick,
+    index: choiceIndex,
+    id: chosen.id,
+  });
+  sim.draftHistory.push({
+    tick: sim.tick,
+    kind: DRAFT_ACTION_KINDS.PICK,
     index: choiceIndex,
     id: chosen.id,
   });
@@ -1512,11 +2880,25 @@ export function chooseUpgrade(sim, choiceIndex, eventsOut = []) {
     y: sim.player.y,
     value: choiceIndex,
     id: chosen.id,
+    tier: chosen.tier || 1,
     color: chosen.accent,
   });
 
+  if (chosen.tier === 2 || (typeof chosen.id === 'string' && chosen.id.startsWith('syn_'))) {
+    eventsOut.push({
+      type: 'synergy_unlock',
+      x: sim.player.x,
+      y: sim.player.y,
+      id: chosen.id,
+      name: chosen.name,
+      color: chosen.accent,
+      intensity: 2.0,
+    });
+  }
+
   spawnWaveEntities(sim, sim.wave + 1, eventsOut);
-  sim.combo = sim.player.combo;
+  processNarrativeEvents(sim, eventsOut, eventsStartIdx);
+  syncSimMeta(sim);
   sim.stateHash = computeStateHash(sim);
   return true;
 }
@@ -1531,6 +2913,18 @@ export function getSimulationSummary(sim) {
     grazeCount: sim.player.grazeCount,
     hp: sim.player.hp,
     maxHp: sim.player.maxHp,
+    aegisShield: sim.player.aegisShield || 0,
+    critHits: sim.player.critHits || 0,
+    rerolls: sim.player.rerolls || 0,
+    banishes: sim.player.banishes || 0,
+    biomeIndex: sim.biomeIndex || 0,
+    biomeId: sim.biome?.id || 'accretion_rim',
+    biomeName: sim.biome?.name || 'ACCRETION RIM',
+    loopCount: sim.loopCount || 1,
+    synergies: Array.isArray(sim.player.synergies) ? sim.player.synergies.slice() : [],
+    pacts: Array.isArray(sim.player.pacts) ? sim.player.pacts.slice() : [],
+    ascensionLevel: sim.ascensionLevel || 0,
+    unlockedLoreCount: Array.isArray(sim.unlockedLoreIds) ? sim.unlockedLoreIds.length : 0,
     status: sim.status,
     seed: sim.seed,
     difficulty: sim.difficulty,

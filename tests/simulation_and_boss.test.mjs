@@ -14,12 +14,22 @@ import {
 
 import { createPRNG } from '../src/engine/prng.js';
 import { createEnemy, createBullet } from '../src/engine/entities.js';
-import { UPGRADE_CATALOG, rollUpgradeChoices, applyUpgrade } from '../src/engine/upgrades.js';
+import {
+  UPGRADE_CATALOG,
+  SYNERGY_CATALOG,
+  ASCENSION_CATALOG,
+  PACT_CATALOG,
+  rollUpgradeChoices,
+  applyUpgrade,
+} from '../src/engine/upgrades.js';
 import { getWaveConfig } from '../src/engine/waves.js';
 import {
   createSimulation,
   stepSimulation,
   chooseUpgrade,
+  chooseAnomaly,
+  rerollUpgradeDraft,
+  banishUpgradeChoice,
   getSimulationSummary,
 } from '../src/engine/simulation.js';
 
@@ -40,13 +50,20 @@ function isPylonAlive(pylon) {
   return (pylon.hp ?? 0) > 0;
 }
 
-function clearCurrentWaveToDraft(sim) {
+function clearCurrentWaveToDraft(sim, { resolveAnomaly = false } = {}) {
   sim.enemies.length = 0;
   sim.wavePendingSpawns.length = 0;
   sim.boss = null;
   const allEvents = [];
   for (let i = 0; i < 360; i += 1) {
     if (sim.status === 'upgrade_draft') break;
+    if (sim.status === 'anomaly_event') {
+      if (resolveAnomaly) {
+        assert.equal(chooseAnomaly(sim, 0, allEvents), true);
+        break;
+      }
+      break;
+    }
     sim.player.hp = sim.player.maxHp;
     const ev = stepSimulation(sim, { buttons: 0, aimAngle: 0 }, []);
     allEvents.push(...ev);
@@ -105,6 +122,7 @@ describe('Simulation Mechanics & Player Controls', () => {
 
     // Arena clamping when holding LEFT continuously
     for (let i = 0; i < 200; i += 1) {
+      if (sim.status === 'anomaly_event') chooseAnomaly(sim, 0);
       if (sim.status === 'upgrade_draft') chooseUpgrade(sim, 0);
       sim.player.hp = sim.player.maxHp;
       stepSimulation(sim, { buttons: INPUT_BITS.LEFT, aimAngle: Math.PI }, []);
@@ -140,6 +158,7 @@ describe('Simulation Mechanics & Player Controls', () => {
 
     // Wait out full cooldown
     for (let i = 0; i < DASH_COOLDOWN_TICKS + 10; i += 1) {
+      if (sim.status === 'anomaly_event') chooseAnomaly(sim, 0);
       if (sim.status === 'upgrade_draft') chooseUpgrade(sim, 0);
       sim.player.hp = sim.player.maxHp;
       stepSimulation(sim, { buttons: 0, aimAngle: 0 }, []);
@@ -242,8 +261,9 @@ describe('Simulation Mechanics & Player Controls', () => {
 });
 
 describe('Wave Clear, Upgrade Draft & Upgrade Modifiers', () => {
-  it('exposes all 8 tactical upgrades and drafts 3 deterministic choices', () => {
+  it('exposes all 18 Tier-1 tactical upgrades (plus V2 catalogs) and drafts 3 deterministic choices', () => {
     const requiredIds = [
+      // Original 8 V1 modules
       'forked_plasma',
       'gravity_tether',
       'chrono_leech',
@@ -252,8 +272,22 @@ describe('Wave Clear, Upgrade Draft & Upgrade Modifiers', () => {
       'overdrive_drones',
       'phase_capacitor',
       'hull_nanites',
+      // 10 V2 modules
+      'void_anchor',
+      'arc_conduit',
+      'kinetic_thruster',
+      'reactive_plating',
+      'singularity_lance',
+      'temporal_echo',
+      'plasma_capacitor',
+      'magnetic_harvester',
+      'quantum_crit',
+      'aegis_shroud',
     ];
-    assert.equal(UPGRADE_CATALOG.length, 8);
+    assert.equal(UPGRADE_CATALOG.length, 18);
+    assert.equal(SYNERGY_CATALOG.length, 6);
+    assert.equal(ASCENSION_CATALOG.length, 5);
+    assert.equal(PACT_CATALOG.length, 4);
     const catalogIds = UPGRADE_CATALOG.map((u) => u.id);
     for (const id of requiredIds) {
       assert.ok(catalogIds.includes(id), `missing upgrade in catalog: ${id}`);
@@ -279,6 +313,20 @@ describe('Wave Clear, Upgrade Draft & Upgrade Modifiers', () => {
     assert.equal(chooseUpgrade(sim, -1, []), false);
     assert.equal(chooseUpgrade(sim, 99, []), false);
     assert.equal(sim.status, 'upgrade_draft');
+
+    // Reroll & Banish work cleanly during upgrade_draft
+    const rerollsBefore = sim.player.rerolls;
+    const banishesBefore = sim.player.banishes;
+    const draftEvents = [];
+    assert.equal(rerollUpgradeDraft(sim, draftEvents), true);
+    assert.equal(sim.player.rerolls, rerollsBefore - 1);
+    assert.ok(draftEvents.some((e) => e.type === 'upgrade_reroll'));
+
+    const banishedId = sim.pendingUpgrades[0].id;
+    assert.equal(banishUpgradeChoice(sim, 0, draftEvents), true);
+    assert.equal(sim.player.banishes, banishesBefore - 1);
+    assert.ok(sim.player.banishedIds.includes(banishedId));
+    assert.ok(draftEvents.some((e) => e.type === 'upgrade_banish'));
 
     // Valid pick resumes playing & advances to Wave 2
     const chosenId = sim.pendingUpgrades[1].id;
@@ -363,15 +411,29 @@ describe('Wave 3 Boss (THE SINGULARITY ARCHITECT) & Game Over', () => {
 
     const sim = createSimulation({ seed: 606, difficulty: 'standard' });
 
-    // Advance Wave 1 -> Wave 2 -> Wave 3
+    // Advance Wave 1 -> Wave 2 -> Wave 3 (handling V2 Wave 2 anomaly_event -> chooseAnomaly -> upgrade_draft!)
     clearCurrentWaveToDraft(sim);
     assert.equal(sim.status, 'upgrade_draft');
     assert.equal(chooseUpgrade(sim, 0), true);
     assert.equal(sim.wave, 2);
 
     const spawnEvents = [];
-    clearCurrentWaveToDraft(sim);
-    assert.equal(sim.status, 'upgrade_draft');
+    const wave2ClearEvents = clearCurrentWaveToDraft(sim, { resolveAnomaly: false });
+    assert.equal(sim.status, 'anomaly_event', 'Wave 2 clear should trigger a Sector Anomaly dilemma');
+    assert.ok(sim.pendingAnomaly && Array.isArray(sim.pendingAnomaly.choices) && sim.pendingAnomaly.choices.length === 2);
+    assert.ok(wave2ClearEvents.some((e) => e.type === 'anomaly_offer'), 'expected anomaly_offer event');
+
+    // Invalid anomaly indices must be rejected safely
+    assert.equal(chooseAnomaly(sim, -1, []), false);
+    assert.equal(chooseAnomaly(sim, 99, []), false);
+    assert.equal(sim.status, 'anomaly_event');
+
+    // Resolving anomaly transitions cleanly into upgrade_draft
+    assert.equal(chooseAnomaly(sim, 0, spawnEvents), true);
+    assert.ok(spawnEvents.some((e) => e.type === 'anomaly_resolve'), 'expected anomaly_resolve event');
+    assert.equal(sim.status, 'upgrade_draft', 'chooseAnomaly should transition into upgrade_draft');
+    assert.equal(sim.pendingUpgrades.length, 3);
+
     assert.equal(chooseUpgrade(sim, 0, spawnEvents), true);
     assert.equal(sim.wave, 3);
 
@@ -500,6 +562,7 @@ describe('Wave 3 Boss (THE SINGULARITY ARCHITECT) & Game Over', () => {
 
     const allEvents = [];
     for (let t = 0; t < 360 && sim.status !== 'game_over'; t += 1) {
+      if (sim.status === 'anomaly_event') chooseAnomaly(sim, 0);
       if (sim.status === 'upgrade_draft') chooseUpgrade(sim, 0);
       if (sim.player.invulnTicks === 0) {
         sim.bullets.push(

@@ -1,7 +1,7 @@
 {
   "name": "aether-rift",
-  "version": "1.0.0",
-  "description": "Deterministic relativistic twin-stick bullet-hell arena shooter with zero runtime dependencies",
+  "version": "2.0.0",
+  "description": "AETHER RIFT v2.0 — Deterministic relativistic bullet-hell roguelite with 5 cosmic biomes, 5 bosses, 3-tier buildcrafting, 60 Hz Dual-Brain AI Pilot, AR2 replays, and YouTube/Twitch Broadcast Studio",
   "type": "module",
   "private": true,
   "engines": {
@@ -10,6 +10,11 @@
   "scripts": {
     "test": "node --test tests/*.test.mjs",
     "build": "node scripts/verify_build.mjs",
-    "check": "npm test && npm run build"
+    "check": "npm test && npm run build",
+    "broadcast:test": "node broadcast/stream_server.mjs --target local --duration 15 --out /tmp/aether-rift-preview.mp4",
+    "broadcast:youtube": "node broadcast/stream_server.mjs --target youtube",
+    "broadcast:twitch": "node broadcast/stream_server.mjs --target twitch",
+    "broadcast:dual": "node broadcast/stream_server.mjs --target dual",
+    "auth:setup": "bash broadcast/setup_auth.sh"
   }
 }
