@@ -840,18 +840,38 @@ export async function startBroadcastStudio(options = {}) {
     });
 
     if (command) {
-      if (command.kind === 'posture') {
+      if (command.kind === 'event' && command.eventId) {
+        broadcastControl({
+          type: 'world_event',
+          eventId: command.eventId,
+          command: command.command,
+          label: command.label,
+          user: msg.author,
+          platform: msg.platform,
+        });
+      } else if (command.kind === 'posture') {
         lastDecisionAt = 0;
         if (lastSnapshot) {
           void processSnapshot(lastSnapshot, { forceVoteReeval: true });
         }
       } else if (
-        (command.kind === 'pick' || command.kind === 'reroll' || command.kind === 'banish') &&
-        lastSnapshot &&
-        (lastSnapshot.status === 'upgrade_draft' || lastSnapshot.status === 'anomaly_event')
+        (command.kind === 'pick' || command.kind === 'reroll' || command.kind === 'banish')
       ) {
-        lastChoiceSignature = '';
-        void processSnapshot(lastSnapshot, { forceVoteReeval: true });
+        broadcastControl({
+          type: 'live_vote',
+          command,
+          user: msg.author,
+          platform: msg.platform,
+          votes: votes.counts,
+          voteSummary: votes,
+        });
+        if (
+          lastSnapshot &&
+          (lastSnapshot.status === 'upgrade_draft' || lastSnapshot.status === 'anomaly_event')
+        ) {
+          lastChoiceSignature = '';
+          void processSnapshot(lastSnapshot, { forceVoteReeval: true });
+        }
       }
     }
   }

@@ -52,24 +52,33 @@ const AI_POSTURE_STYLE = Object.freeze({
 });
 
 const BIOME_STAR_TINTS = Object.freeze([
-  // 0: Accretion Rim
-  ['182, 206, 245', '124, 242, 255', '196, 152, 255'],
-  // 1: Solar Corona
-  ['255, 214, 186', '255, 168, 92', '255, 224, 132'],
-  // 2: Quantum Lattice
-  ['188, 242, 232', '88, 250, 202', '142, 255, 178'],
-  // 3: Cryo Nebula
-  ['206, 226, 255', '156, 224, 255', '208, 174, 255'],
-  // 4: Void Singularity
-  ['244, 198, 236', '255, 112, 214', '255, 214, 118'],
+  // 0: Kepler Accretion Belt / Accretion Rim
+  ['194, 224, 255', '124, 242, 255', '255, 206, 128'],
+  // 1: Helios Photosphere / Solar Corona
+  ['255, 218, 186', '255, 168, 92', '255, 232, 142'],
+  // 2: Vela Magnetar / Quantum Lattice
+  ['214, 196, 255', '134, 224, 255', '188, 134, 255'],
+  // 3: Carina Cryo Nebula
+  ['214, 242, 255', '128, 255, 220', '166, 214, 255'],
+  // 4: Kardashev Dyson Lattice
+  ['196, 248, 236', '88, 250, 202', '255, 220, 122'],
+  // 5: Einstein Ring
+  ['246, 212, 255', '255, 218, 128', '174, 206, 255'],
+  // 6: Crab Supernova Remnant
+  ['196, 246, 255', '255, 134, 174', '214, 184, 255'],
+  // 7: Gargantua Event Horizon
+  ['255, 244, 216', '255, 118, 214', '142, 242, 255'],
 ]);
 
 const BIOME_BG_FALLBACKS = Object.freeze([
-  '#050814',
-  '#16070a',
-  '#041212',
-  '#0b071a',
-  '#07030d',
+  '#040814',
+  '#170608',
+  '#06071c',
+  '#05101c',
+  '#041312',
+  '#0c061a',
+  '#090917',
+  '#04020a',
 ]);
 
 // ---------------------------------------------------------------------------
@@ -115,7 +124,7 @@ function createSpriteCache(scale = 1) {
   const safeScale = scale >= 2.1 ? 3 : scale >= 1.35 ? 2 : 1;
   return {
     scale: safeScale,
-    backdrops: [null, null, null, null, null],
+    backdrops: [null, null, null, null, null, null, null, null],
     enemyBullets: new Map(),
     playerBolts: new Map(),
     glowBlobs: new Map(),
@@ -140,7 +149,7 @@ function paintRadialCloud(g, x, y, r0, r1, c0, c1, c2) {
  * Zero per-frame radial gradient cost during gameplay.
  */
 function getBackdropCanvas(cache, biomeIndex = 0) {
-  const idx = ((biomeIndex | 0) % 5 + 5) % 5;
+  const idx = ((biomeIndex | 0) % 8 + 8) % 8;
   if (cache.backdrops[idx]) return cache.backdrops[idx];
 
   const sc = cache.scale || 1;
@@ -150,44 +159,36 @@ function getBackdropCanvas(cache, biomeIndex = 0) {
   if (!g) return null;
   if (sc !== 1) g.scale(sc, sc);
 
-  g.fillStyle = BIOME_BG_FALLBACKS[idx] || '#050814';
+  g.fillStyle = BIOME_BG_FALLBACKS[idx] || '#040814';
   g.fillRect(0, 0, ARENA_W, ARENA_H);
 
   if (idx === 0) {
-    // 0: ACCRETION RIM — Deep Indigo + Sapphire-Cyan & Violet Accretion Nebula
-    paintRadialCloud(g, 260, 170, 10, 450, 'rgba(24, 62, 134, 0.25)', 'rgba(13, 24, 64, 0.10)', 'rgba(5, 8, 20, 0)');
-    paintRadialCloud(g, 1020, 560, 10, 470, 'rgba(72, 24, 128, 0.22)', 'rgba(30, 12, 62, 0.08)', 'rgba(5, 8, 20, 0)');
-    paintRadialCloud(g, 640, 360, 20, 520, 'rgba(12, 54, 78, 0.16)', 'rgba(8, 22, 42, 0.06)', 'rgba(5, 8, 20, 0)');
-    // Subtle distant gravitational lensing arc
-    g.strokeStyle = 'rgba(56, 249, 255, 0.05)';
-    g.lineWidth = 2;
-    g.beginPath();
-    g.ellipse(640, 360, 420, 210, -0.18, 0, TWO_PI);
-    g.stroke();
+    // 0: KEPLER ACCRETION BELT — Obsidian Deep + Sapphire Cyan & Amber Orbital Nebula
+    paintRadialCloud(g, 240, 170, 10, 480, 'rgba(24, 78, 156, 0.28)', 'rgba(13, 28, 72, 0.11)', 'rgba(4, 8, 20, 0)');
+    paintRadialCloud(g, 1040, 560, 10, 500, 'rgba(196, 114, 28, 0.22)', 'rgba(72, 34, 16, 0.09)', 'rgba(4, 8, 20, 0)');
+    paintRadialCloud(g, 640, 360, 20, 520, 'rgba(14, 68, 96, 0.18)', 'rgba(8, 22, 42, 0.06)', 'rgba(4, 8, 20, 0)');
   } else if (idx === 1) {
-    // 1: SOLAR CORONA — Volcanic Crimson + Blazing Magnetar Amber Prominences
-    paintRadialCloud(g, 1040, 120, 18, 560, 'rgba(255, 118, 42, 0.24)', 'rgba(148, 34, 24, 0.12)', 'rgba(22, 7, 10, 0)');
-    paintRadialCloud(g, 230, 590, 15, 480, 'rgba(182, 44, 28, 0.22)', 'rgba(92, 18, 24, 0.09)', 'rgba(22, 7, 10, 0)');
-    paintRadialCloud(g, 640, 340, 25, 490, 'rgba(255, 186, 74, 0.09)', 'rgba(116, 28, 18, 0.05)', 'rgba(22, 7, 10, 0)');
-    // Distant coronal magnetic loop arcs
-    g.strokeStyle = 'rgba(255, 154, 68, 0.06)';
-    g.lineWidth = 2.5;
-    g.beginPath();
-    g.arc(1140, 90, 330, Math.PI * 0.48, Math.PI * 1.05);
-    g.stroke();
-    g.strokeStyle = 'rgba(255, 209, 102, 0.045)';
-    g.beginPath();
-    g.arc(1140, 90, 430, Math.PI * 0.52, Math.PI * 1.02);
-    g.stroke();
+    // 1: HELIOS PHOTOSPHERE — Blazing Crimson + Molten Gold Solar Limb
+    paintRadialCloud(g, 1080, 580, 24, 640, 'rgba(255, 134, 42, 0.32)', 'rgba(168, 36, 22, 0.15)', 'rgba(23, 6, 8, 0)');
+    paintRadialCloud(g, 210, 140, 15, 480, 'rgba(196, 48, 32, 0.24)', 'rgba(92, 18, 24, 0.09)', 'rgba(23, 6, 8, 0)');
+    paintRadialCloud(g, 640, 340, 25, 510, 'rgba(255, 198, 78, 0.11)', 'rgba(116, 28, 18, 0.05)', 'rgba(23, 6, 8, 0)');
   } else if (idx === 2) {
-    // 2: QUANTUM LATTICE — Abyssal Slate-Teal + Emerald Tachyon Folding Clouds + Faint Hex Watermark
-    paintRadialCloud(g, 310, 210, 15, 470, 'rgba(16, 128, 106, 0.22)', 'rgba(8, 56, 54, 0.09)', 'rgba(4, 18, 18, 0)');
-    paintRadialCloud(g, 970, 520, 15, 490, 'rgba(28, 146, 112, 0.20)', 'rgba(10, 62, 58, 0.08)', 'rgba(4, 18, 18, 0)');
-    paintRadialCloud(g, 640, 360, 20, 510, 'rgba(46, 242, 184, 0.08)', 'rgba(12, 58, 56, 0.04)', 'rgba(4, 18, 18, 0)');
-    // Subtle baked hex-lattice watermark
-    g.strokeStyle = 'rgba(46, 242, 184, 0.045)';
-    g.lineWidth = 1;
-    const hexR = 46;
+    // 2: VELA MAGNETAR — Electric Ultramarine + Violet Pulsar Magnetosphere
+    paintRadialCloud(g, 640, 360, 20, 540, 'rgba(114, 72, 232, 0.26)', 'rgba(34, 24, 98, 0.11)', 'rgba(6, 7, 28, 0)');
+    paintRadialCloud(g, 260, 190, 15, 440, 'rgba(42, 148, 235, 0.20)', 'rgba(16, 42, 92, 0.08)', 'rgba(6, 7, 28, 0)');
+    paintRadialCloud(g, 1020, 530, 15, 460, 'rgba(154, 68, 224, 0.20)', 'rgba(48, 18, 86, 0.08)', 'rgba(6, 7, 28, 0)');
+  } else if (idx === 3) {
+    // 3: CARINA CRYO NEBULA — Glacial Ice Cyan + Aurora Emerald Clouds
+    paintRadialCloud(g, 280, 500, 15, 520, 'rgba(42, 178, 218, 0.26)', 'rgba(18, 62, 102, 0.10)', 'rgba(5, 16, 28, 0)');
+    paintRadialCloud(g, 960, 190, 15, 500, 'rgba(36, 198, 152, 0.24)', 'rgba(14, 72, 68, 0.10)', 'rgba(5, 16, 28, 0)');
+    paintRadialCloud(g, 640, 360, 20, 540, 'rgba(140, 216, 255, 0.12)', 'rgba(22, 54, 94, 0.05)', 'rgba(5, 16, 28, 0)');
+  } else if (idx === 4) {
+    // 4: KARDASHEV DYSON LATTICE — Deep Emerald-Titanium Megastructure + Baked Hex Matrix
+    paintRadialCloud(g, 310, 210, 15, 490, 'rgba(16, 148, 116, 0.24)', 'rgba(8, 56, 54, 0.09)', 'rgba(4, 19, 18, 0)');
+    paintRadialCloud(g, 970, 520, 15, 490, 'rgba(214, 148, 32, 0.18)', 'rgba(72, 48, 16, 0.08)', 'rgba(4, 19, 18, 0)');
+    g.strokeStyle = 'rgba(46, 242, 184, 0.055)';
+    g.lineWidth = 1.1;
+    const hexR = 48;
     const dx = hexR * 1.5;
     const dy = hexR * Math.sqrt(3);
     g.beginPath();
@@ -206,36 +207,21 @@ function getBackdropCanvas(cache, biomeIndex = 0) {
       }
     }
     g.stroke();
-  } else if (idx === 3) {
-    // 3: CRYO NEBULA — Midnight Amethyst + Glacial Ice-Cyan & Frost-Violet Stasis Clouds
-    paintRadialCloud(g, 280, 510, 15, 500, 'rgba(82, 148, 218, 0.22)', 'rgba(32, 52, 112, 0.09)', 'rgba(11, 7, 26, 0)');
-    paintRadialCloud(g, 960, 190, 15, 480, 'rgba(116, 62, 196, 0.23)', 'rgba(48, 24, 96, 0.09)', 'rgba(11, 7, 26, 0)');
-    paintRadialCloud(g, 640, 360, 20, 520, 'rgba(140, 206, 255, 0.11)', 'rgba(42, 34, 98, 0.05)', 'rgba(11, 7, 26, 0)');
-    // Subtle baked crystalline refraction diagonals
-    g.strokeStyle = 'rgba(156, 216, 255, 0.045)';
-    g.lineWidth = 1.2;
-    g.beginPath();
-    for (let k = -2; k < 8; k++) {
-      g.moveTo(k * 220, 0);
-      g.lineTo(k * 220 + 360, ARENA_H);
-    }
-    g.stroke();
+  } else if (idx === 5) {
+    // 5: EINSTEIN RING — Royal Indigo + Iridescent Magenta & Prismatic Gold Lensing Clouds
+    paintRadialCloud(g, 640, 360, 30, 520, 'rgba(182, 58, 224, 0.24)', 'rgba(64, 20, 96, 0.11)', 'rgba(12, 6, 26, 0)');
+    paintRadialCloud(g, 340, 240, 10, 420, 'rgba(244, 178, 62, 0.16)', 'rgba(84, 48, 28, 0.07)', 'rgba(12, 6, 26, 0)');
+    paintRadialCloud(g, 940, 480, 10, 420, 'rgba(88, 142, 255, 0.18)', 'rgba(28, 34, 88, 0.07)', 'rgba(12, 6, 26, 0)');
+  } else if (idx === 6) {
+    // 6: CRAB SUPERNOVA REMNANT — Shockwave Turquoise + Synchrotron Magenta Filaments
+    paintRadialCloud(g, 360, 320, 15, 500, 'rgba(24, 188, 216, 0.25)', 'rgba(12, 62, 86, 0.10)', 'rgba(9, 9, 23, 0)');
+    paintRadialCloud(g, 900, 400, 15, 500, 'rgba(226, 48, 108, 0.25)', 'rgba(86, 18, 52, 0.10)', 'rgba(9, 9, 23, 0)');
+    paintRadialCloud(g, 640, 360, 20, 460, 'rgba(136, 72, 224, 0.16)', 'rgba(34, 18, 62, 0.06)', 'rgba(9, 9, 23, 0)');
   } else {
-    // 4: VOID SINGULARITY — Null Obsidian + Royal Magenta & Gilded Event-Horizon Lensing
-    paintRadialCloud(g, 410, 360, 15, 450, 'rgba(176, 30, 138, 0.23)', 'rgba(72, 14, 68, 0.10)', 'rgba(7, 3, 13, 0)');
-    paintRadialCloud(g, 870, 360, 15, 450, 'rgba(196, 128, 34, 0.18)', 'rgba(86, 36, 48, 0.08)', 'rgba(7, 3, 13, 0)');
-    paintRadialCloud(g, 640, 360, 25, 340, 'rgba(255, 68, 204, 0.12)', 'rgba(40, 8, 42, 0.06)', 'rgba(7, 3, 13, 0)');
-    // Subtle twin binary event-horizon rings baked into center
-    g.strokeStyle = 'rgba(255, 209, 102, 0.065)';
-    g.lineWidth = 1.6;
-    g.beginPath();
-    g.arc(640, 360, 195, 0, TWO_PI);
-    g.stroke();
-    g.strokeStyle = 'rgba(255, 68, 204, 0.055)';
-    g.lineWidth = 1.4;
-    g.beginPath();
-    g.arc(640, 360, 295, 0, TWO_PI);
-    g.stroke();
+    // 7: GARGANTUA EVENT HORIZON — Pure Abyss + Relativistic White-Gold & Hawking Magenta
+    paintRadialCloud(g, 410, 360, 15, 460, 'rgba(198, 36, 146, 0.25)', 'rgba(72, 14, 68, 0.10)', 'rgba(4, 2, 10, 0)');
+    paintRadialCloud(g, 870, 360, 15, 460, 'rgba(232, 158, 42, 0.22)', 'rgba(96, 44, 24, 0.08)', 'rgba(4, 2, 10, 0)');
+    paintRadialCloud(g, 640, 360, 25, 360, 'rgba(255, 209, 102, 0.14)', 'rgba(42, 10, 46, 0.07)', 'rgba(4, 2, 10, 0)');
   }
 
   cache.backdrops[idx] = c;
@@ -472,10 +458,11 @@ function createStarfield(count = STAR_COUNT) {
   return { count, x, y, r, depth, phase, tint };
 }
 
-function drawStarfield(ctx, stars, player, clock, reducedMotion, biomeIndex = 0) {
+function drawStarfield(ctx, stars, player, clock, reducedMotion, biomeIndex = 0, warpTicks = 0) {
   const pxOff = player ? (player.x - ARENA_W * 0.5) : 0;
   const pyOff = player ? (player.y - ARENA_H * 0.5) : 0;
-  const palette = BIOME_STAR_TINTS[((biomeIndex | 0) % 5 + 5) % 5] || BIOME_STAR_TINTS[0];
+  const palette = BIOME_STAR_TINTS[((biomeIndex | 0) % 8 + 8) % 8] || BIOME_STAR_TINTS[0];
+  const warpFrac = !reducedMotion && warpTicks > 0 ? Math.min(1, warpTicks / 90) : 0;
 
   ctx.save();
   for (let i = 0; i < stars.count; i++) {
@@ -492,13 +479,219 @@ function drawStarfield(ctx, stars, player, clock, reducedMotion, biomeIndex = 0)
       : 0.35 + 0.45 * (0.5 + 0.5 * Math.sin(clock * (1.2 + stars.depth[i] * 55) + stars.phase[i]));
     const t = stars.tint[i];
     const alpha = t === 0 ? twinkle * 0.78 : twinkle;
-    ctx.fillStyle = `rgba(${palette[t]}, ${alpha.toFixed(3)})`;
 
-    const rad = stars.r[i] * 0.55;
+    if (warpFrac > 0.04) {
+      // Luminous radial hyperspace star-streaks during seamless level jumps!
+      const dx = sx - ARENA_W * 0.5;
+      const dy = sy - ARENA_H * 0.5;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+      const streak = (14 + dist * 0.24) * warpFrac * (0.6 + d * 22);
+      ctx.strokeStyle = `rgba(${palette[t]}, ${Math.min(1, alpha * 1.15).toFixed(3)})`;
+      ctx.lineWidth = stars.r[i] * (0.7 + warpFrac * 0.8);
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx + (dx / dist) * streak, sy + (dy / dist) * streak);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = `rgba(${palette[t]}, ${alpha.toFixed(3)})`;
+      const rad = stars.r[i] * 0.55;
+      ctx.beginPath();
+      ctx.arc(sx, sy, rad, 0, TWO_PI);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+/**
+ * Draws an unmistakable animated deep-space celestial landmark unique to each of the 8 Realms
+ * behind the spacetime grid (zero heavy gradients per frame, < 0.3ms GPU cost!).
+ */
+function drawCosmicLandmark(ctx, sim, clock, reducedMotion) {
+  const landmark = sim?.biome?.landmark;
+  if (!landmark) return;
+  const pxOff = sim?.player ? (sim.player.x - ARENA_W * 0.5) * 0.025 : 0;
+  const pyOff = sim?.player ? (sim.player.y - ARENA_H * 0.5) * 0.025 : 0;
+  const t = reducedMotion ? 0 : clock;
+
+  ctx.save();
+  ctx.translate(ARENA_W * 0.5 - pxOff, ARENA_H * 0.5 - pyOff);
+
+  if (landmark === 'accretion_disk') {
+    // 1. KEPLER ACCRETION BELT: Tilted glowing amber-cyan accretion disk & dark planetary core
+    ctx.rotate(-0.22);
+    ctx.globalCompositeOperation = 'lighter';
+    for (let r = 0; r < 4; r++) {
+      const rx = 250 + r * 58;
+      const ry = 82 + r * 19;
+      ctx.strokeStyle = r % 2 === 0 ? 'rgba(56, 249, 255, 0.13)' : 'rgba(255, 184, 77, 0.14)';
+      ctx.lineWidth = 4 - r * 0.5;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, rx, ry, 0, t * (0.14 - r * 0.02), t * (0.14 - r * 0.02) + Math.PI * 1.65);
+      ctx.stroke();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = 'rgba(4, 10, 26, 0.78)';
     ctx.beginPath();
-    ctx.arc(sx, sy, rad, 0, TWO_PI);
+    ctx.arc(0, 0, 74, 0, TWO_PI);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(56, 249, 255, 0.28)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  } else if (landmark === 'solar_limb') {
+    // 2. HELIOS PHOTOSPHERE: Massive glowing curved solar horizon + breathing magnetic loops
+    ctx.translate(390, 310);
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.strokeStyle = 'rgba(255, 148, 56, 0.20)';
+    ctx.lineWidth = 18;
+    ctx.beginPath();
+    ctx.arc(0, 0, 420, Math.PI * 0.92, Math.PI * 1.56);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 224, 128, 0.28)';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(0, 0, 412, Math.PI * 0.94, Math.PI * 1.54);
+    ctx.stroke();
+    // Animated magnetic prominence loops rising off the solar limb
+    for (let k = 0; k < 3; k++) {
+      const a = Math.PI * (1.05 + k * 0.18) + Math.sin(t * 0.5 + k) * 0.03;
+      const lx = Math.cos(a) * 412;
+      const ly = Math.sin(a) * 412;
+      const loopR = 46 + k * 14 + Math.sin(t * 1.4 + k * 2) * 8;
+      ctx.strokeStyle = 'rgba(255, 120, 46, 0.22)';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(lx, ly, loopR, a - 1.2, a + 1.2);
+      ctx.stroke();
+    }
+  } else if (landmark === 'magnetar_pulsar') {
+    // 3. VELA MAGNETAR: Spinning neutron core with sweeping twin lighthouse gamma jets & dipole arcs
+    ctx.globalCompositeOperation = 'lighter';
+    const spin = t * 0.65;
+    ctx.save();
+    ctx.rotate(spin);
+    ctx.fillStyle = 'rgba(157, 125, 255, 0.08)';
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(780, -95);
+    ctx.lineTo(780, 95);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(-780, -95);
+    ctx.lineTo(-780, 95);
+    ctx.closePath();
+    ctx.fill();
+    // Dipole field loops
+    ctx.strokeStyle = 'rgba(56, 249, 255, 0.14)';
+    ctx.lineWidth = 1.6;
+    for (let k = 1; k <= 3; k++) {
+      ctx.beginPath();
+      ctx.ellipse(0, -55 * k, 44 * k, 58 * k, 0, 0, TWO_PI);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(0, 55 * k, 44 * k, 58 * k, 0, 0, TWO_PI);
+      ctx.stroke();
+    }
+    ctx.restore();
+    ctx.fillStyle = 'rgba(220, 200, 255, 0.36)';
+    ctx.beginPath();
+    ctx.arc(0, 0, 18 + Math.sin(t * 6) * 2.5, 0, TWO_PI);
+    ctx.fill();
+  } else if (landmark === 'aurora_curtain') {
+    // 4. CARINA CRYO NEBULA: Rippling multi-wave emerald & glacial ice aurora curtains
+    ctx.globalCompositeOperation = 'lighter';
+    for (let band = 0; band < 3; band++) {
+      ctx.strokeStyle = band === 1 ? 'rgba(78, 242, 184, 0.15)' : 'rgba(124, 232, 255, 0.13)';
+      ctx.lineWidth = 22 - band * 4;
+      ctx.beginPath();
+      for (let x = -660; x <= 660; x += 60) {
+        const y =
+          -140 +
+          band * 115 +
+          Math.sin(x * 0.0055 + t * (0.45 + band * 0.12) + band) * 58 +
+          Math.cos(x * 0.009 - t * 0.3) * 24;
+        if (x === -660) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+  } else if (landmark === 'dyson_megastructure') {
+    // 5. KARDASHEV DYSON LATTICE: Colossal counter-rotating hexagonal megastructure rings
+    ctx.globalCompositeOperation = 'lighter';
+    for (let ring = 0; ring < 3; ring++) {
+      ctx.save();
+      ctx.rotate(t * (ring % 2 === 0 ? 0.07 : -0.05) + ring * 0.5);
+      const rad = 175 + ring * 95;
+      ctx.strokeStyle = ring === 1 ? 'rgba(251, 191, 36, 0.13)' : 'rgba(46, 242, 184, 0.14)';
+      ctx.lineWidth = ring === 0 ? 3.2 : 1.8;
+      ctx.beginPath();
+      for (let s = 0; s < 6; s++) {
+        const a = (s * TWO_PI) / 6;
+        const px = Math.cos(a) * rad;
+        const py = Math.sin(a) * rad;
+        if (s === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.stroke();
+      ctx.restore();
+    }
+  } else if (landmark === 'einstein_lens') {
+    // 6. EINSTEIN RING: Prismatic gravitational lensing halos & warped starlight arcs
+    ctx.globalCompositeOperation = 'lighter';
+    for (let k = 0; k < 4; k++) {
+      const r = 135 + k * 64;
+      const rot = t * (0.12 - k * 0.025) * (k % 2 === 0 ? 1 : -1);
+      ctx.strokeStyle = k % 2 === 0 ? 'rgba(255, 209, 102, 0.17)' : 'rgba(232, 121, 249, 0.15)';
+      ctx.lineWidth = 3.5 - k * 0.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, rot, rot + Math.PI * 1.15);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, 0, r, rot + Math.PI * 1.32, rot + Math.PI * 1.85);
+      ctx.stroke();
+    }
+  } else if (landmark === 'supernova_shell') {
+    // 7. CRAB SUPERNOVA REMNANT: Expanding pulsar-wind synchrotron shock rings
+    ctx.globalCompositeOperation = 'lighter';
+    for (let k = 0; k < 4; k++) {
+      const phase = ((t * 0.16 + k * 0.25) % 1);
+      const r = 70 + phase * 440;
+      const alpha = (1 - phase) * 0.2;
+      ctx.strokeStyle = k % 2 === 0 ? `rgba(34, 211, 238, ${alpha.toFixed(3)})` : `rgba(244, 63, 94, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = 3.2 * (1 - phase * 0.5);
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, TWO_PI);
+      ctx.stroke();
+    }
+  } else if (landmark === 'black_hole_horizon') {
+    // 8. GARGANTUA EVENT HORIZON: Relativistic black-hole shadow + glowing white-gold photon ring
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.strokeStyle = 'rgba(255, 209, 102, 0.24)';
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 340, 74, -0.14, 0, TWO_PI);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 82, 184, 0.18)';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 410, 96, -0.14, t * 0.15, t * 0.15 + Math.PI * 1.7);
+    ctx.stroke();
+    // Photon sphere ring
+    ctx.strokeStyle = 'rgba(255, 244, 204, 0.34)';
+    ctx.lineWidth = 3.2;
+    ctx.beginPath();
+    ctx.arc(0, 0, 128, 0, TWO_PI);
+    ctx.stroke();
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = 'rgba(2, 1, 6, 0.90)';
+    ctx.beginPath();
+    ctx.arc(0, 0, 124, 0, TWO_PI);
     ctx.fill();
   }
+
   ctx.restore();
 }
 
@@ -983,6 +1176,153 @@ function drawBiomeHazards(ctx, cache, hazards, clock, reducedMotion) {
         ctx.fill();
       }
 
+      ctx.restore();
+    } else if (hz.kind === 'pulsar_beam' || hz.kind === 'laser_gate') {
+      const isPulsar = hz.kind === 'pulsar_beam';
+      const angle = hz.angle || 0;
+      const len = hz.length || 1600;
+      const width = hz.width || 30;
+      const halfW = width * 0.5;
+      const halfL = len * 0.5;
+      const primaryRgb = isPulsar ? '167, 139, 250' : '46, 242, 184';
+      const coreHex = isPulsar ? '#f5d0fe' : '#fef08a';
+
+      ctx.save();
+      ctx.translate(hz.x, hz.y);
+      ctx.rotate(angle);
+      if (isTelegraph) {
+        const maxT = hz.maxTelegraphTicks || 56;
+        const prog = Math.max(0, Math.min(1, 1 - (hz.telegraphTicks ?? hz.timer ?? maxT) / maxT));
+        ctx.fillStyle = `rgba(${primaryRgb}, ${(0.08 + prog * 0.16).toFixed(3)})`;
+        ctx.fillRect(-halfL, -halfW, len, width);
+        ctx.strokeStyle = `rgba(${primaryRgb}, ${(0.45 + prog * 0.5).toFixed(3)})`;
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([14, 10]);
+        ctx.lineDashOffset = reducedMotion ? 0 : -clock * 150;
+        ctx.beginPath();
+        ctx.moveTo(-halfL, -halfW);
+        ctx.lineTo(halfL, -halfW);
+        ctx.moveTo(-halfL, halfW);
+        ctx.lineTo(halfL, halfW);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      } else {
+        const remA = hz.activeTicks ?? hz.timer ?? 90;
+        const fadeOut = remA < 14 ? Math.max(0, remA / 14) : 1;
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = `rgba(${primaryRgb}, ${(0.32 * fadeOut).toFixed(3)})`;
+        ctx.fillRect(-halfL, -halfW * 1.5, len, width * 1.5);
+        ctx.fillStyle = `rgba(${primaryRgb}, ${(0.76 * fadeOut).toFixed(3)})`;
+        ctx.fillRect(-halfL, -halfW * 0.82, len, width * 0.82);
+        ctx.fillStyle = coreHex;
+        ctx.globalAlpha = 0.92 * fadeOut;
+        ctx.fillRect(-halfL, -halfW * 0.3, len, width * 0.3);
+      }
+      if (isPulsar) {
+        // Spinning neutron anchor core
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = '#e9d5ff';
+        ctx.beginPath();
+        ctx.arc(0, 0, 12, 0, TWO_PI);
+        ctx.fill();
+      }
+      ctx.restore();
+    } else if (hz.kind === 'shockwave_ring') {
+      const r = hz.radius || 28;
+      const gapAng = hz.gapAngle || 0;
+      const halfGap = (hz.gapArc || 0.74) * 0.5;
+      const ringW = hz.ringWidth || 24;
+      ctx.save();
+      ctx.translate(hz.x, hz.y);
+      if (isTelegraph) {
+        const maxT = hz.maxTelegraphTicks || 46;
+        const prog = Math.max(0, Math.min(1, 1 - (hz.telegraphTicks ?? hz.timer ?? maxT) / maxT));
+        ctx.strokeStyle = `rgba(34, 211, 238, ${(0.35 + prog * 0.55).toFixed(3)})`;
+        ctx.lineWidth = 2.2;
+        ctx.setLineDash([8, 6]);
+        ctx.beginPath();
+        ctx.arc(0, 0, 26 + prog * 28, 0, TWO_PI);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      } else {
+        const fade = Math.max(0.15, 1 - r / (hz.maxRadius || 820));
+        ctx.globalCompositeOperation = 'lighter';
+        // Lethal cyan-magenta expanding arc (omitting the safe harmonic gap!)
+        const startA = gapAng + halfGap;
+        const endA = gapAng + TWO_PI - halfGap;
+        ctx.strokeStyle = `rgba(244, 63, 94, ${(0.34 * fade).toFixed(3)})`;
+        ctx.lineWidth = ringW;
+        ctx.beginPath();
+        ctx.arc(0, 0, r, startA, endA);
+        ctx.stroke();
+
+        ctx.strokeStyle = `rgba(34, 211, 238, ${(0.88 * fade).toFixed(3)})`;
+        ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.arc(0, 0, r, startA, endA);
+        ctx.stroke();
+
+        // Crisp glowing emerald markers flanking the safe passage gap!
+        ctx.strokeStyle = `rgba(52, 211, 153, ${(0.78 * fade).toFixed(3)})`;
+        ctx.lineWidth = 2;
+        ctx.setLineDash([6, 6]);
+        ctx.beginPath();
+        ctx.arc(0, 0, r, gapAng - halfGap, gapAng + halfGap);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.restore();
+    } else if (hz.kind === 'meteor') {
+      const r = hz.radius || 20;
+      const ang = Math.atan2(hz.vy || 1, hz.vx || 1);
+      ctx.save();
+      ctx.translate(hz.x, hz.y);
+      ctx.rotate(ang);
+      ctx.globalCompositeOperation = 'lighter';
+      // Fiery tapered comet plasma tail
+      const tailLen = r * 5.2;
+      const grad = ctx.createLinearGradient(r, 0, -tailLen, 0);
+      grad.addColorStop(0, 'rgba(255, 245, 200, 0.95)');
+      grad.addColorStop(0.32, 'rgba(255, 138, 61, 0.72)');
+      grad.addColorStop(1, 'rgba(255, 56, 36, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(r * 0.9, 0);
+      ctx.lineTo(-tailLen, -r * 0.95);
+      ctx.lineTo(-tailLen * 0.7, 0);
+      ctx.lineTo(-tailLen, r * 0.95);
+      ctx.closePath();
+      ctx.fill();
+      // Molten rock core
+      ctx.fillStyle = '#fff3c4';
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.72, 0, TWO_PI);
+      ctx.fill();
+      ctx.restore();
+    } else if (hz.kind === 'aegis_pod') {
+      const r = hz.radius || 22;
+      const pulse = reducedMotion ? 1 : 0.92 + 0.12 * Math.sin(clock * 7);
+      ctx.save();
+      ctx.translate(hz.x, hz.y);
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.85)';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * pulse, 0, TWO_PI);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(52, 211, 153, 0.25)';
+      ctx.fill();
+      // Glowing shield cross inside pod
+      ctx.fillStyle = '#ecfdf5';
+      ctx.fillRect(-3, -10, 6, 20);
+      ctx.fillRect(-10, -3, 20, 6);
+      if (hz.ownerLabel) {
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.font = '700 10px ui-monospace, Menlo, Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#a7f3d0';
+        ctx.fillText(hz.ownerLabel.slice(0, 16), 0, -r - 8);
+      }
       ctx.restore();
     }
   }
@@ -3492,17 +3832,20 @@ export function renderFrame(renderer, sim, events, perfStats, options = DEFAULT_
     ctx.translate(renderer.shakeX, renderer.shakeY);
   }
 
-  // Layer A: Pre-Baked Biome Cosmic Nebula Backdrop (5 distinct biomes!)
+  // Layer A: Pre-Baked Biome Cosmic Nebula Backdrop (8 distinct realms!)
   const backdrop = getBackdropCanvas(renderer.sprites, biomeIndex);
   if (backdrop) {
     ctx.drawImage(backdrop, 0, 0, ARENA_W, ARENA_H);
   } else {
-    ctx.fillStyle = (sim && sim.biome && sim.biome.bg) || BIOME_BG_FALLBACKS[((biomeIndex | 0) % 5 + 5) % 5] || '#050814';
+    ctx.fillStyle = (sim && sim.biome && sim.biome.bg) || BIOME_BG_FALLBACKS[((biomeIndex | 0) % 8 + 8) % 8] || '#040814';
     ctx.fillRect(0, 0, ARENA_W, ARENA_H);
   }
 
-  // Layer B: Biome-Tinted Parallax Cosmic Starfield
-  drawStarfield(ctx, renderer.stars, sim ? sim.player : null, renderer.clock, reducedMotion, biomeIndex);
+  // Layer B: Biome-Tinted Parallax Cosmic Starfield (with Hyperspace Warp Streaks!)
+  drawStarfield(ctx, renderer.stars, sim ? sim.player : null, renderer.clock, reducedMotion, biomeIndex, sim?.warpTicks || 0);
+
+  // Layer B2: Animated Celestial Realm Landmark (unique to each of the 8 Realms!)
+  drawCosmicLandmark(ctx, sim, renderer.clock, reducedMotion);
 
   // Layer C: Biome-Reactive Dynamic Warped Spacetime Gravity Grid
   drawSpacetimeGrid(ctx, renderer.grid, renderer.hud.chronoBlend, reducedMotion, sim ? sim.biome : null);
@@ -3548,7 +3891,7 @@ export function renderFrame(renderer, sim, events, perfStats, options = DEFAULT_
   drawArenaFrame(ctx, sim, renderer.hud.chronoBlend);
   drawHudOverlay(ctx, renderer.hud, sim, perfStats, opts);
 
-  if (showAiOverlay) {
+  if (showAiOverlay && !opts.isBroadcast) {
     drawAiMindPostureBadge(ctx, opts.aiTelemetry, Boolean(opts.isReplay), renderer.clock, reducedMotion);
   }
 

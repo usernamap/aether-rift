@@ -160,6 +160,27 @@ function triggerWaveBanner(hudState, waveNum, subtitle, isBoss, sim = null) {
   const numStr = String(waveNum).padStart(2, '0');
   const loopCount = sim?.loopCount || 1;
   const biomeAccent = sim?.biome?.accent || (isBoss ? '#ff64c8' : '#5ef5ff');
+
+  if (sim?.continuousFlow) {
+    const lvlStr = String(sim.odysseyLevel || waveNum || 1).padStart(2, '0');
+    const stage = sim.odysseyStage || 1;
+    // Show monumental full banner ONLY on new Cosmic Realm entry (Stage 1) or Sovereign Boss (Stage 4)!
+    if (stage !== 1 && !isBoss) return;
+    const horizonPrefix = loopCount >= 2 ? `HORIZON ${toRoman(loopCount)} · ` : '';
+    hudState.bannerActive = true;
+    hudState.bannerIsBoss = Boolean(isBoss);
+    hudState.bannerAccent = isBoss ? (sim?.boss?.color || biomeAccent) : biomeAccent;
+    hudState.bannerTitle = isBoss
+      ? (sim?.boss?.name || sim?.biome?.bossName || 'REALM SOVEREIGN')
+      : `${horizonPrefix}LEVEL ${lvlStr} · ${sim?.biome?.name || 'COSMIC SECTOR'}`;
+    hudState.bannerSubtitle = isBoss
+      ? `${sim?.biome?.name || 'SECTOR'} · SOVEREIGN ENCOUNTER`
+      : (sim?.biome?.subtitle || sim?.odysseySpec?.scienceTitle || 'DEEP SPACE EXPEDITION');
+    hudState.bannerTimer = 0;
+    hudState.bannerDuration = isBoss ? 3.2 : 3.4;
+    return;
+  }
+
   const loopPrefix = loopCount >= 2 ? `LOOP ${toRoman(loopCount)} · ` : '';
 
   hudState.bannerActive = true;
@@ -188,8 +209,8 @@ function activateTransmission(hudState, tx, dedupeKey) {
     : (typeof tx.speaker === 'string' && tx.speaker ? tx.speaker : 'VEX-9');
   const speakerColor = speakerObj?.color || tx.accent || '#38f9ff';
 
-  const rawSec = typeof tx.ttlTicks === 'number' && tx.ttlTicks > 0 ? tx.ttlTicks / 60 : 4.5;
-  const duration = Math.max(3.8, Math.min(5.2, rawSec));
+  const rawSec = typeof tx.ttlTicks === 'number' && tx.ttlTicks > 0 ? tx.ttlTicks / 60 : 5.2;
+  const duration = Math.max(4.0, Math.min(6.4, rawSec));
 
   hudState.txActive = true;
   hudState.txSpeakerId = String(speakerId).toUpperCase();
@@ -244,7 +265,7 @@ export function updateHudState(hudState, sim, events, dt, perfStats = null) {
         hudState.damageFlash = 1.0;
       } else if (ev.type === 'wave_start') {
         const w = typeof ev.value === 'number' ? ev.value : (sim?.wave ?? 1);
-        const isBoss = w > 0 && w % 3 === 0;
+        const isBoss = ev.isOdyssey ? Boolean(ev.isBossStage) : (w > 0 && w % 3 === 0);
         const sub = (typeof ev.id === 'string' && ev.id) ? ev.id : (sim?.waveTitle || '');
         triggerWaveBanner(hudState, w, sub, isBoss, sim);
         hudState.lastWave = w;
@@ -547,30 +568,38 @@ function drawChronoAndDamageVignette(ctx, hudState, sim, reducedMotion) {
 function drawBiomeAndMutatorPills(ctx, sim) {
   if (!sim) return;
   const biome = sim.biome;
-  const biomeName = (biome && biome.name ? biome.name : 'ACCRETION RIM').toUpperCase();
+  const biomeName = (biome && biome.name ? biome.name : 'KEPLER ACCRETION BELT').toUpperCase();
   const accent = (biome && (biome.accent || biome.palette?.accent)) || '#38f9ff';
   const loopCount = Math.max(1, sim.loopCount || 1);
-  const sectorInBiome = Math.max(1, Math.min(3, sim.sectorInBiome || (((Math.max(1, sim.wave || 1) - 1) % 3) + 1)));
+  const isOdyssey = Boolean(sim.continuousFlow);
+  const totalPips = isOdyssey ? 4 : 3;
+  const activePip = isOdyssey
+    ? Math.max(1, Math.min(4, sim.odysseyStage || 1))
+    : Math.max(1, Math.min(3, sim.sectorInBiome || (((Math.max(1, sim.wave || 1) - 1) % 3) + 1)));
 
   const x = 16;
   const y = 14;
   const h = 26;
-  const label = `LOOP ${toRoman(loopCount)} · ${biomeName}`;
+  const lvlNum = String(sim.odysseyLevel || 1).padStart(2, '0');
+  const label = isOdyssey
+    ? (loopCount >= 2 ? `H-${toRoman(loopCount)} · LVL ${lvlNum} · ${biomeName}` : `LEVEL ${lvlNum} · ${biomeName}`)
+    : `LOOP ${toRoman(loopCount)} · ${biomeName}`;
 
   ctx.save();
   ctx.font = `700 11px ${MONO_FONT}`;
   const textW = measureTextWidth(ctx, label, 6.7);
-  const pillW = Math.min(296, Math.max(168, Math.ceil(textW + 62)));
+  const pipsWidth = totalPips * 10 + 18;
+  const pillW = Math.min(390, Math.max(196, Math.ceil(textW + pipsWidth + 24)));
 
-  // Main Biome & Loop pill
-  ctx.fillStyle = 'rgba(6, 10, 22, 0.84)';
-  ctx.strokeStyle = hexAlpha(accent, 0.56);
-  ctx.lineWidth = 1.15;
+  // Translucent cosmic realm header pill
+  ctx.fillStyle = 'rgba(5, 9, 20, 0.72)';
+  ctx.strokeStyle = hexAlpha(accent, 0.48);
+  ctx.lineWidth = 1.1;
   chamferRectPath(ctx, x, y, pillW, h, 6);
   ctx.fill();
   ctx.stroke();
 
-  // Left biome accent bar
+  // Left realm accent bar
   ctx.fillStyle = accent;
   ctx.fillRect(x + 5, y + 5, 3, h - 10);
 
@@ -578,15 +607,15 @@ function drawBiomeAndMutatorPills(ctx, sim) {
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = '#edf7ff';
-  const fitted = fitTextToWidth(ctx, label, pillW - 54, 6.7);
+  const fitted = fitTextToWidth(ctx, label, pillW - pipsWidth - 18, 6.7);
   ctx.fillText(fitted, x + 14, y + h * 0.5 + 0.5);
 
-  // 3 sector progress pips inside right side of pill (pip 3 = Boss sector!)
-  const pipBaseX = x + pillW - 30;
+  // Stage progress pips inside right side of pill (final pip = Sovereign Boss!)
+  const pipBaseX = x + pillW - (totalPips * 9) - 6;
   const pipY = y + h * 0.5;
-  for (let s = 0; s < 3; s++) {
-    const filled = s < sectorInBiome;
-    const isBossPip = s === 2;
+  for (let s = 0; s < totalPips; s++) {
+    const filled = s < activePip;
+    const isBossPip = s === totalPips - 1;
     ctx.fillStyle = filled
       ? (isBossPip ? '#ff5a88' : accent)
       : 'rgba(120, 148, 190, 0.28)';
@@ -595,39 +624,43 @@ function drawBiomeAndMutatorPills(ctx, sim) {
     ctx.fill();
   }
 
-  // Active Sector Mutator pill directly below when present
-  const mut = sim.activeMutator;
-  if (mut && mut.name) {
+  // Beneath realm pill: show clean scientific phenomenon tag in Odyssey, or mutator in Arcade
+  const subTag = isOdyssey
+    ? (sim.odysseySpec?.scienceTitle || sim.biome?.subtitle || '')
+    : (sim.activeMutator?.name ? `MUTATOR · ${String(sim.activeMutator.name).toUpperCase()}` : '');
+  const subAccent = isOdyssey
+    ? (sim.biome?.accentSecondary || accent)
+    : (sim.activeMutator?.accent || '#b56bff');
+
+  if (subTag) {
     const mutY = y + h + 6;
-    const mutH = 22;
-    const mutAccent = mut.accent || '#b56bff';
-    const mutLabel = `MUTATOR · ${String(mut.name).toUpperCase()}`;
+    const mutH = 20;
+    const mutLabel = String(subTag).toUpperCase();
 
-    ctx.font = `700 10px ${MONO_FONT}`;
-    const mutTextW = measureTextWidth(ctx, mutLabel, 6.1);
-    const mutW = Math.min(316, Math.max(146, Math.ceil(mutTextW + 26)));
+    ctx.font = `700 9.5px ${MONO_FONT}`;
+    const mutTextW = measureTextWidth(ctx, mutLabel, 6.0);
+    const mutW = Math.min(310, Math.max(132, Math.ceil(mutTextW + 26)));
 
-    ctx.fillStyle = 'rgba(9, 8, 22, 0.82)';
-    ctx.strokeStyle = hexAlpha(mutAccent, 0.55);
-    ctx.lineWidth = 1.05;
+    ctx.fillStyle = 'rgba(6, 9, 20, 0.62)';
+    ctx.strokeStyle = hexAlpha(subAccent, 0.42);
+    ctx.lineWidth = 1.0;
     roundedRectPath(ctx, x, mutY, mutW, mutH, 5);
     ctx.fill();
     ctx.stroke();
 
-    // Glowing mutator diamond icon
-    ctx.fillStyle = mutAccent;
+    ctx.fillStyle = subAccent;
     ctx.beginPath();
-    ctx.moveTo(x + 10, mutY + mutH * 0.5 - 3.5);
-    ctx.lineTo(x + 13.5, mutY + mutH * 0.5);
-    ctx.lineTo(x + 10, mutY + mutH * 0.5 + 3.5);
-    ctx.lineTo(x + 6.5, mutY + mutH * 0.5);
+    ctx.moveTo(x + 10, mutY + mutH * 0.5 - 3.2);
+    ctx.lineTo(x + 13.2, mutY + mutH * 0.5);
+    ctx.lineTo(x + 10, mutY + mutH * 0.5 + 3.2);
+    ctx.lineTo(x + 6.8, mutY + mutH * 0.5);
     ctx.closePath();
     ctx.fill();
 
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#e7e2ff';
-    ctx.fillText(fitTextToWidth(ctx, mutLabel, mutW - 22, 6.1), x + 19, mutY + mutH * 0.5 + 0.5);
+    ctx.fillStyle = '#dbeafe';
+    ctx.fillText(fitTextToWidth(ctx, mutLabel, mutW - 22, 6.0), x + 19, mutY + mutH * 0.5 + 0.5);
   }
 
   ctx.restore();
@@ -902,9 +935,9 @@ function drawTransmissionStrip(ctx, hudState, isReplay, showTelemetry, reducedMo
 
   // Keep cleanly above bottom Chrono readout AND above DOM .replay-bar during replay,
   // and shifted right of the 336px F3 telemetry panel when telemetry is toggled open.
-  const maxAllowedW = showTelemetry ? 660 : 780;
+  const maxAllowedW = showTelemetry ? 660 : 940;
   const centerX = showTelemetry ? 740 : ARENA_W * 0.5;
-  const baseY = isReplay ? ARENA_H - 112 : ARENA_H - 64;
+  const baseY = isReplay ? ARENA_H - 112 : ARENA_H - 68;
   const y = baseY + offsetY;
 
   ctx.save();
@@ -1161,6 +1194,49 @@ export function drawHudOverlay(ctx, hudState, sim, perfStats, options = {}) {
 
   drawWaveBanner(ctx, hudState, reducedMotion);
   drawTransmissionStrip(ctx, hudState, isReplay, showTelemetry, reducedMotion);
+
+  // Web browser player non-blocking Odyssey Relic Bar (keys 1 / 2 / 3 / R mid-flight!)
+  if (!options?.isBroadcast && sim?.continuousFlow && sim?.liveDraft?.choices?.length > 0) {
+    const ld = sim.liveDraft;
+    const dx = 16;
+    const dw = 330;
+    const dh = 96;
+    const dy = ARENA_H - dh - 16;
+    const secLeft = Math.max(0, ld.ticksLeft / 60);
+    const frac = Math.max(0, Math.min(1, ld.ticksLeft / Math.max(1, ld.maxTicks || 540)));
+    const accent = sim.biome?.accent || '#38f9ff';
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(4, 9, 22, 0.80)';
+    ctx.strokeStyle = hexAlpha(accent, 0.56);
+    ctx.lineWidth = 1.15;
+    roundedRectPath(ctx, dx, dy, dw, dh, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = 'rgba(30, 41, 59, 0.78)';
+    ctx.fillRect(dx + 10, dy + 22, dw - 20, 3);
+    ctx.fillStyle = accent;
+    ctx.fillRect(dx + 10, dy + 22, (dw - 20) * frac, 3);
+
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.font = `700 9.5px ${MONO_FONT}`;
+    ctx.fillStyle = '#7dd3fc';
+    ctx.fillText('PRESS 1 / 2 / 3 · R REROLL', dx + 12, dy + 12);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillText(`${secLeft.toFixed(1)}s`, dx + dw - 12, dy + 12);
+
+    ctx.textAlign = 'left';
+    ctx.font = `600 10.5px ${MONO_FONT}`;
+    for (let i = 0; i < ld.choices.length; i += 1) {
+      const u = ld.choices[i];
+      ctx.fillStyle = u.tier === 2 ? '#fde68a' : '#e2e8f0';
+      ctx.fillText(`[${i + 1}] ${String(u.name || '').slice(0, 30)}`, dx + 12, dy + 38 + i * 20);
+    }
+    ctx.restore();
+  }
 
   if (isReplay) {
     drawReplayBadge(ctx, hudState, sim, reducedMotion);

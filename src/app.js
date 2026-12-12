@@ -23,6 +23,9 @@ import {
   rerollUpgradeDraft,
   banishUpgradeChoice,
   chooseAnomaly,
+  resolveLiveDraft,
+  rerollLiveDraft,
+  triggerViewerWorldEvent,
   getSimulationSummary,
 } from './engine/simulation.js';
 import {
@@ -67,7 +70,7 @@ import { createInputController } from './input/controller.js';
 
 const MAX_FRAME_DT = 0.1;
 const MAX_STEPS_PER_FRAME = 6;
-const VALID_MODES = new Set(['arcade', 'daily', 'custom']);
+const VALID_MODES = new Set(['odyssey', 'arcade', 'daily', 'custom']);
 const VALID_DIFFICULTIES = new Set(Object.keys(DIFFICULTIES));
 const POSTURE_ORDER = Object.freeze([
   AI_POSTURES.AGGRESSIVE,
@@ -86,7 +89,7 @@ const ROMAN_LOOPS = Object.freeze(['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VI
 const AI_DRAFT_PREVIEW_MS = 650;
 const AI_DRAFT_COMMIT_MS = 1800;
 const AI_BROADCAST_DRAFT_WAIT_MS = 6500;
-const BROADCAST_RESTART_SECONDS = 6;
+const BROADCAST_RESTART_SECONDS = 2;
 const MAX_FEED_ITEMS = 6;
 const MAX_CHAT_ITEMS = 5;
 const MAX_BROADCAST_REPLAY_TICKS = 36000; // 10 min cap in 24/7 broadcast to avoid unbounded heap/WS 1009
@@ -139,6 +142,7 @@ function formatCombo(value) {
 }
 
 function formatModeLabel(mode) {
+  if (mode === 'odyssey') return 'Odyssey';
   if (mode === 'daily') return 'Daily';
   if (mode === 'custom') return 'Custom';
   return 'Arcade';
@@ -1057,11 +1061,8 @@ function initApp() {
   // --- Canvas Sizing ---
   function handleResize() {
     if (isCaptureMode) {
-      // Render #game-canvas at exact 16:9 physical pixels of the captured arena panel
-      // (e.g. 2880x1620 at 4K UHD) — 0.00% aspect squash & true native 4K sprite/backdrop caches!
-      const arenaPhysW = Math.max(960, Math.round(960 * (captureResolution.w / 1280)));
-      const arenaPhysH = Math.max(540, Math.round(540 * (captureResolution.h / 720)));
-      resizeRenderer(renderer, arenaPhysW, arenaPhysH, 1);
+      // Full-bleed native 4K UHD (3840x2160) gameplay — 100% screen dedicated to space action!
+      resizeRenderer(renderer, captureResolution.w, captureResolution.h, 1);
       return;
     }
     if (!arenaStage) return;
@@ -1515,6 +1516,17 @@ function initApp() {
           pushExternalDecision(msg);
         } else if (msg.type === 'chat') {
           pushChatOverlay(msg);
+        } else if (msg.type === 'world_event' && msg.eventId && activeSim) {
+          triggerViewerWorldEvent(activeSim, msg.eventId, msg.user || 'VIEWER', pendingEvents);
+        } else if (msg.type === 'live_vote') {
+          if (msg.votes) {
+            activeVoteState.votes = msg.votes.counts || msg.votes;
+            activeVoteState.updatedAt = Date.now();
+            renderVoteBars();
+          }
+          if (msg.command?.kind === 'reroll' && activeSim?.liveDraft) {
+            rerollLiveDraft(activeSim, pendingEvents);
+          }
         } else if (msg.type === 'posture' && msg.posture) {
           setAIPosture(msg.posture, msg.reason || 'Bridge tactical override.', 12000);
         } else if (msg.type === 'start_capture') {
@@ -1612,6 +1624,35 @@ function initApp() {
     return curY;
   }
 
+  function computeLiveDraftWinner(sim) {
+    if (!sim || !sim.liveDraft || !Array.isArray(sim.liveDraft.choices) || sim.liveDraft.choices.length === 0) {
+      return 0;
+    }
+    const votes = activeVoteState.votes || {};
+    let bestVoteIdx = -1;
+    let bestVotes = 0;
+    for (let i = 0; i < sim.liveDraft.choices.length; i += 1) {
+      const cnt = Number(votes[`!${i + 1}`]) || 0;
+      if (cnt > bestVotes) {
+        bestVotes = cnt;
+        bestVoteIdx = i;
+      }
+    }
+    if (bestVoteIdx >= 0) return bestVoteIdx;
+
+    // Fallback to Tryhard AI optimal synergy scorer (zero pause!)
+    const mockDraftSim = {
+      ...sim,
+      status: 'upgrade_draft',
+      pendingUpgrades: sim.liveDraft.choices,
+    };
+    const dec = decideAIDraftAction(mockDraftSim, aiPilot, null);
+    if (dec && dec.kind === 'pick' && Number.isInteger(dec.index)) {
+      return Math.max(0, Math.min(sim.liveDraft.choices.length - 1, dec.index));
+    }
+    return 0;
+  }
+
   function renderBroadcastCaptureComposite(sim) {
     if (!captureActive || !captureCtx || !captureCanvas || !canvas) return;
 
@@ -1624,84 +1665,8 @@ function initApp() {
     ctx.save();
     ctx.setTransform(sx, 0, 0, sy, 0, 0);
 
-    // 1. Studio Obsidian Background
-    ctx.fillStyle = '#05070f';
-    ctx.fillRect(0, 0, 1280, 720);
-
-    // 2. Top Studio Bar (1280 x 44) with dynamic measureText() layout (zero collisions!)
-    ctx.fillStyle = '#0a1022';
-    ctx.fillRect(0, 0, 1280, 44);
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, 44.5);
-    ctx.lineTo(1280, 44.5);
-    ctx.stroke();
-
-    ctx.textBaseline = 'middle';
-    let topX = 16;
-    ctx.font = '800 14px ui-monospace, Menlo, Consolas, monospace';
-    ctx.fillStyle = '#f1f5f9';
-    const titleStr = 'AETHER RIFT v2.0';
-    ctx.fillText(titleStr, topX, 22);
-    topX += Math.ceil(ctx.measureText(titleStr).width) + 12;
-
-    const resBadge = ch >= 2160 ? '4K60 STUDIO' : ch >= 1440 ? '1440P STUDIO' : ch >= 1080 ? '1080P STUDIO' : '720P STUDIO';
-    const pillText = `LIVE · ${resBadge}`;
-    ctx.font = '800 10.5px ui-monospace, Menlo, Consolas, monospace';
-    const pillW = Math.max(134, Math.ceil(ctx.measureText(pillText).width) + 20);
-    ctx.fillStyle = 'rgba(225, 29, 72, 0.28)';
-    drawCaptureRoundedRect(ctx, topX, 11, pillW, 22, 11);
-    ctx.fill();
-    ctx.strokeStyle = '#fb7185';
-    ctx.stroke();
-    ctx.fillStyle = '#fecdd3';
-    ctx.fillText(pillText, topX + 10, 22);
-    topX += pillW + 16;
-
-    const p = sim?.player || {};
-    const aegisStr = (p.aegisShield || 0) > 0 ? `+${p.aegisShield} AEG` : '';
-    const cPct = Math.round(((p.chrono || 0) / Math.max(1, p.chronoMax || CHRONO_MAX)) * 100);
-    const topMetrics = [
-      { text: `SCORE ${formatScore(sim?.score || 0)}`, color: '#7dd3fc' },
-      { text: `W${sim?.wave || 1}·L${formatLoopRoman(sim?.loopCount || 1)}`, color: '#f1f5f9' },
-      {
-        text: `HULL ${p.hp || 0}/${p.maxHp || 5}${aegisStr ? ` ${aegisStr}` : ''}`,
-        color: (p.hp || 0) <= 1 && (p.aegisShield || 0) <= 0 ? '#fb7185' : '#38bdf8',
-      },
-      { text: `CHR ${cPct}%`, color: '#a78bfa' },
-      { text: `COMBO ${formatCombo(p.combo || 0)}`, color: '#fbbf24' },
-    ];
-
-    ctx.font = '700 12.5px ui-monospace, Menlo, Consolas, monospace';
-    for (let i = 0; i < topMetrics.length; i += 1) {
-      const m = topMetrics[i];
-      const w = Math.ceil(ctx.measureText(m.text).width);
-      if (topX + w > 1132) break;
-      ctx.fillStyle = m.color;
-      ctx.fillText(m.text, topX, 22);
-      topX += w + 18;
-    }
-
-    // Right-aligned posture pill in top bar
-    const postureLabel = aiPilot.posture;
-    ctx.font = '800 11.5px ui-monospace, Menlo, Consolas, monospace';
-    const postW = Math.ceil(ctx.measureText(postureLabel).width) + 20;
-    const postX = 1264 - postW;
-    ctx.fillStyle = 'rgba(52, 211, 153, 0.16)';
-    drawCaptureRoundedRect(ctx, postX, 11, postW, 22, 6);
-    ctx.fill();
-    ctx.strokeStyle = '#34d399';
-    ctx.stroke();
-    ctx.fillStyle = '#6ee7b7';
-    ctx.fillText(postureLabel, postX + 10, 22);
-
-    // 3. Main Exact-16:9 Arena Stage (960 x 540 at x=14, y=54 -> 2880x1620 exact in 4K!)
-    // Crop strictly to renderer's logical arena viewport to guarantee 0.00% aspect squash!
-    const ax = 14;
-    const ay = 54;
-    const aw = 960;
-    const ah = 540;
+    // 1. 100% FULL-BLEED PURE GAMEPLAY VIEWPORT (1280x720 -> 3840x2160 native 4K!)
+    // Zero sidebars, zero meta-tech clutter, zero aspect distortion.
     try {
       const vp = renderer?.viewport;
       const cropW = vp && vp.physScale > 0 ? Math.min(canvas.width, ARENA_W * vp.physScale) : canvas.width;
@@ -1710,391 +1675,186 @@ function initApp() {
       const cropY = vp && vp.physScale > 0 ? Math.max(0, vp.physOffsetY) : 0;
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(canvas, cropX, cropY, cropW, cropH, ax, ay, aw, ah);
+      ctx.drawImage(canvas, cropX, cropY, cropW, cropH, 0, 0, 1280, 720);
     } catch {
-      // Canvas may not be drawable yet
-    }
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(ax, ay, aw, ah);
-
-    const voteCounts = activeVoteState.votes || {};
-
-    // If Upgrade Draft or Anomaly Modal is open, composite crisp broadcast cards right onto the video stream!
-    if (sim && sim.status === 'upgrade_draft' && Array.isArray(sim.pendingUpgrades) && sim.pendingUpgrades.length > 0) {
-      const boxX = ax + 14;
-      const boxY = ay + 46;
-      const boxW = aw - 28;
-      const boxH = 446;
-      ctx.fillStyle = 'rgba(5, 8, 18, 0.88)';
-      drawCaptureRoundedRect(ctx, boxX, boxY, boxW, boxH, 10);
-      ctx.fill();
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-
-      ctx.fillStyle = '#7dd3fc';
-      ctx.font = '800 18px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`RIFT RESONANCE — WAVE ${sim.wave} DRAFT`, boxX + 20, boxY + 28);
-
-      const rerollsLeft = Math.max(0, Math.floor(p.rerolls || 0));
-      const banishesLeft = Math.max(0, Math.floor(p.banishes || 0));
-      const msLeft = Math.max(0, aiDraftCommitDeadlineMs - Date.now());
-      const secLeftStr = msLeft > 0 ? `${(msLeft / 1000).toFixed(1)}s` : 'LOCKING';
-      ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillStyle = rerollsLeft > 0 ? '#38bdf8' : '#64748b';
-      ctx.fillText(`!reroll (${rerollsLeft})`, boxX + boxW - 328, boxY + 28);
-      ctx.fillStyle = banishesLeft > 0 ? '#fb7185' : '#64748b';
-      ctx.fillText(`!banish (${banishesLeft})`, boxX + boxW - 224, boxY + 28);
-      ctx.fillStyle = '#fbbf24';
-      ctx.fillText(`LOCK: ${secLeftStr}`, boxX + boxW - 110, boxY + 28);
-
-      const totalWait = Math.max(1000, getEffectiveDraftWaitMs());
-      const frac = Math.max(0, Math.min(1, msLeft / totalWait));
-      ctx.fillStyle = '#14203b';
-      ctx.fillRect(boxX + 20, boxY + 46, boxW - 40, 5);
-      ctx.fillStyle = frac < 0.25 ? '#fb7185' : '#38bdf8';
-      ctx.fillRect(boxX + 20, boxY + 46, (boxW - 40) * frac, 5);
-
-      ctx.fillStyle = '#a7f3d0';
-      ctx.font = '700 12px ui-monospace, Menlo, Consolas, monospace';
-      const rationale = aiPlannedDraftDecision?.reason || 'Vote !1 !2 !3 !reroll !banish 1-3 in chat — AI syncing…';
-      ctx.fillText(rationale.slice(0, 102), boxX + 20, boxY + 68);
-
-      const cards = sim.pendingUpgrades;
-      const cardGap = 16;
-      const cardW = Math.floor((boxW - 40 - cardGap * 2) / 3);
-      const startX = boxX + 20;
-      for (let i = 0; i < cards.length; i += 1) {
-        const u = cards[i];
-        const cx = startX + i * (cardW + cardGap);
-        const cy = boxY + 86;
-        const chCard = 340;
-        const isPickSelected =
-          aiPlannedDraftDecision &&
-          aiPlannedDraftDecision.kind === 'pick' &&
-          aiPlannedDraftDecision.index === i;
-        const isBanishSelected =
-          aiPlannedDraftDecision &&
-          aiPlannedDraftDecision.kind === 'banish' &&
-          aiPlannedDraftDecision.index === i;
-
-        ctx.fillStyle = u.tier === 2 ? '#2b1e0a' : u.tier === 4 ? '#2d0c18' : '#0f1830';
-        drawCaptureRoundedRect(ctx, cx, cy, cardW, chCard, 10);
-        ctx.fill();
-        ctx.strokeStyle = isBanishSelected
-          ? '#fb7185'
-          : isPickSelected
-            ? '#34d399'
-            : u.tier === 2
-              ? '#fbbf24'
-              : u.tier === 4
-                ? '#fb7185'
-                : '#38bdf8';
-        ctx.lineWidth = isPickSelected || isBanishSelected ? 3.2 : 1.5;
-        ctx.stroke();
-
-        ctx.fillStyle = u.tier === 4 ? '#fda4af' : '#fbbf24';
-        ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
-        ctx.fillText(`[${i + 1}] ${formatUpgradeRarityLabel(u)}`, cx + 14, cy + 24);
-
-        const cardVotes = Number(voteCounts[`!${i + 1}`]) || 0;
-        if (cardVotes > 0) {
-          const vLabel = `${cardVotes} VOTE${cardVotes > 1 ? 'S' : ''}`;
-          ctx.font = '800 10px ui-monospace, Menlo, Consolas, monospace';
-          const vw = Math.ceil(ctx.measureText(vLabel).width) + 12;
-          ctx.fillStyle = 'rgba(52, 211, 153, 0.25)';
-          drawCaptureRoundedRect(ctx, cx + cardW - vw - 12, cy + 14, vw, 18, 9);
-          ctx.fill();
-          ctx.fillStyle = '#6ee7b7';
-          ctx.fillText(vLabel, cx + cardW - vw - 6, cy + 23);
-        }
-
-        ctx.fillStyle = '#f1f5f9';
-        ctx.font = '800 16px ui-sans-serif, system-ui, sans-serif';
-        ctx.fillText(String(u.name || '').slice(0, 26), cx + 14, cy + 54);
-
-        ctx.fillStyle = '#cbd5e1';
-        ctx.font = '500 12.5px ui-sans-serif, system-ui, sans-serif';
-        const nextY = drawBroadcastWrappedText(ctx, u.description || '', cx + 14, cy + 84, cardW - 28, 18, 6);
-
-        const hint = getUpgradeHintText(u);
-        const hintText = typeof hint === 'string' ? hint : (hint && typeof hint.text === 'string' ? hint.text : '');
-        if (hintText) {
-          ctx.fillStyle = (hint && hint.isRisk) || u.tier === 4 ? '#fda4af' : '#fde68a';
-          ctx.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
-          drawBroadcastWrappedText(ctx, hintText, cx + 14, Math.max(nextY + 8, cy + 216), cardW - 28, 16, 3);
-        }
-
-        ctx.fillStyle = isBanishSelected ? '#fda4af' : isPickSelected ? '#6ee7b7' : '#fbbf24';
-        ctx.font = '800 12px ui-monospace, Menlo, Consolas, monospace';
-        const footerTag = isBanishSelected
-          ? 'BANISHING CARD'
-          : isPickSelected
-            ? 'SELECTED'
-            : formatUpgradeStackLabel(u, p.upgrades);
-        ctx.fillText(footerTag, cx + 14, cy + chCard - 20);
-        if (isPickSelected || isBanishSelected) {
-          ctx.fillStyle = '#94a3b8';
-          const stLabel = formatUpgradeStackLabel(u, p.upgrades);
-          ctx.fillText(stLabel, cx + cardW - Math.ceil(ctx.measureText(stLabel).width) - 14, cy + chCard - 20);
-        }
-      }
-    } else if (sim && sim.status === 'anomaly_event' && sim.pendingAnomaly) {
-      const anom = sim.pendingAnomaly;
-      const boxX = ax + 24;
-      const boxY = ay + 68;
-      const boxW = aw - 48;
-      const boxH = 384;
-      ctx.fillStyle = 'rgba(10, 8, 26, 0.90)';
-      drawCaptureRoundedRect(ctx, boxX, boxY, boxW, boxH, 10);
-      ctx.fill();
-      ctx.strokeStyle = '#a78bfa';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-
-      ctx.fillStyle = '#ddd6fe';
-      ctx.font = '800 18px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`SECTOR ANOMALY · ${anom.title}`, boxX + 22, boxY + 30);
-
-      const msLeft = Math.max(0, aiDraftCommitDeadlineMs - Date.now());
-      ctx.fillStyle = '#fbbf24';
-      ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`VOTE !1 / !2 · ${(msLeft / 1000).toFixed(1)}s`, boxX + boxW - 155, boxY + 30);
-
-      ctx.fillStyle = '#cbd5e1';
-      ctx.font = '600 13px ui-sans-serif, system-ui, sans-serif';
-      drawBroadcastWrappedText(ctx, anom.transmission || '', boxX + 22, boxY + 60, boxW - 44, 19, 2);
-
-      const choices = anom.choices || [];
-      const cardW = Math.floor((boxW - 60) / 2);
-      for (let i = 0; i < choices.length; i += 1) {
-        const c = choices[i];
-        const cx = boxX + 22 + i * (cardW + 16);
-        const cy = boxY + 114;
-        const isSel = aiPlannedDraftDecision?.kind === 'anomaly' && aiPlannedDraftDecision.index === i;
-        ctx.fillStyle = '#141936';
-        drawCaptureRoundedRect(ctx, cx, cy, cardW, 244, 10);
-        ctx.fill();
-        ctx.strokeStyle = isSel ? '#34d399' : '#a78bfa';
-        ctx.lineWidth = isSel ? 3 : 1.5;
-        ctx.stroke();
-
-        ctx.fillStyle = '#fbbf24';
-        ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
-        ctx.fillText(`[${i + 1}] ${c.riskTag || 'PROTOCOL'}`, cx + 16, cy + 28);
-        ctx.fillStyle = '#f1f5f9';
-        ctx.font = '800 16px ui-sans-serif, system-ui, sans-serif';
-        ctx.fillText(String(c.label || '').slice(0, 34), cx + 16, cy + 62);
-        ctx.fillStyle = '#cbd5e1';
-        ctx.font = '500 13px ui-sans-serif, system-ui, sans-serif';
-        drawBroadcastWrappedText(ctx, c.effectSummary || '', cx + 16, cy + 96, cardW - 32, 20, 5);
-      }
-    } else if (appPhase === 'game_over' && broadcastRestartRemaining > 0) {
-      ctx.fillStyle = 'rgba(8, 13, 28, 0.92)';
-      drawCaptureRoundedRect(ctx, ax + 160, ay + 160, aw - 320, 210, 12);
-      ctx.fill();
-      ctx.strokeStyle = '#fbbf24';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-
-      ctx.fillStyle = '#fbbf24';
-      ctx.font = '800 15px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`RUN #${marathonStats.runNumber} COMPLETE · AR2 HASH ${sim?.stateHash || '00000000'}`, ax + 188, ay + 198);
-      ctx.fillStyle = '#f1f5f9';
-      ctx.font = '800 22px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`SCORE ${formatScore(sim?.score || 0)} · W${sim?.wave || 1} LOOP ${formatLoopRoman(sim?.loopCount || 1)}`, ax + 188, ay + 244);
-      ctx.fillStyle = '#cbd5e1';
-      ctx.font = '700 13px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`KILLS ${formatScore(sim?.kills || 0)} · MAX COMBO ${formatCombo(p.maxCombo || 0)}`, ax + 188, ay + 282);
-      ctx.fillStyle = '#7dd3fc';
-      ctx.font = '700 14px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`AUTO-DEPLOYING NEXT RUN IN ${broadcastRestartRemaining}s…`, ax + 188, ay + 328);
+      ctx.fillStyle = '#040814';
+      ctx.fillRect(0, 0, 1280, 720);
     }
 
-    // 4. Bottom Live Ticker Bar (960 x 106 at x=14, y=602)
-    ctx.fillStyle = '#0b1226';
-    drawCaptureRoundedRect(ctx, 14, 602, 960, 106, 8);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(125, 211, 252, 0.3)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
+    const p = sim?.player || {};
+    const accent = sim?.biome?.accent || '#38f9ff';
+    ctx.textBaseline = 'middle';
 
-    ctx.fillStyle = '#7dd3fc';
-    ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
-    const biomeLabel = `${sim?.biome?.name || 'ACCRETION RIM'} · ${sim?.activeMutator?.name || 'STANDARD GRAVITY'}`;
-    ctx.fillText(`SECTOR: ${biomeLabel}`, 28, 620);
+    // 2. Top-Right Ultra-Clean Diegetic Score, Combo, Hull Pips & Active Evolutions
+    ctx.save();
+    ctx.textAlign = 'right';
+    ctx.shadowColor = 'rgba(2, 6, 18, 0.9)';
+    ctx.shadowBlur = 8;
 
-    ctx.fillStyle = '#94a3b8';
-    const cmdLine = 'VOTE: !1 !2 !3 !reroll !banish !boss  |  PLAY: usernamap.github.io/aether-rift';
-    const cmdX = Math.max(360, 962 - Math.ceil(ctx.measureText(cmdLine).width));
-    ctx.fillText(cmdLine, cmdX, 620);
+    ctx.font = '800 22px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(formatScore(sim?.score || 0), 1262, 26);
 
-    for (let i = 0; i < Math.min(3, tacticalFeed.length); i += 1) {
-      ctx.fillStyle = i === 0 ? '#f1f5f9' : '#94a3b8';
-      ctx.font = '600 12px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`▸ ${tacticalFeed[i].text.slice(0, 110)}`, 28, 646 + i * 21);
+    const comboVal = p.combo || 0;
+    const comboStr = `${formatCombo(comboVal)}${sim?.overdriveTicks > 0 ? '  ·  OVERDRIVE' : ''}`;
+    ctx.font = '800 11.5px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillStyle = sim?.overdriveTicks > 0 ? '#fde047' : comboVal >= 10 ? '#fbbf24' : '#7dd3fc';
+    ctx.fillText(comboStr, 1262, 46);
+
+    // Hull & Aegis Pips (right-aligned sleek glowing segments)
+    const maxHp = Math.max(1, p.maxHp || 5);
+    const curHp = Math.max(0, p.hp || 0);
+    const aegis = Math.max(0, p.aegisShield || 0);
+    const pipW = 14;
+    const pipGap = 4;
+    let hx = 1262;
+    for (let a = 0; a < aegis; a += 1) {
+      hx -= pipW;
+      ctx.fillStyle = '#34d399';
+      drawCaptureRoundedRect(ctx, hx, 58, pipW, 6, 2);
+      ctx.fill();
+      hx -= pipGap;
+    }
+    for (let h = 0; h < maxHp; h += 1) {
+      hx -= pipW;
+      const alive = h >= (maxHp - curHp);
+      ctx.fillStyle = alive ? (curHp <= 1 && aegis === 0 ? '#fb7185' : '#38bdf8') : 'rgba(148, 163, 184, 0.22)';
+      drawCaptureRoundedRect(ctx, hx, 58, pipW, 6, 2);
+      ctx.fill();
+      hx -= pipGap;
     }
 
-    // 5. Right Studio Cockpit Panel (282 x 654 at x=984, y=54)
-    const rx = 984;
-    const rw = 282;
-    ctx.fillStyle = '#0a1022';
-    drawCaptureRoundedRect(ctx, rx, 54, rw, 654, 8);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
-    ctx.stroke();
-
-    ctx.font = '800 10px ui-monospace, Menlo, Consolas, monospace';
-    ctx.fillStyle = bridgeConnected ? '#34d399' : '#fbbf24';
-    ctx.fillText(bridgeConnected ? '● STUDIO BRIDGE LIVE' : '● AUTONOMOUS PILOT', rx + 14, 72);
-    ctx.fillStyle = '#7dd3fc';
-    const fpsText = `${perfStats.fps || captureFps} FPS`;
-    ctx.fillText(fpsText, rx + rw - Math.ceil(ctx.measureText(fpsText).width) - 14, 72);
-
-    ctx.fillStyle = '#94a3b8';
-    ctx.fillText('AI THREAT DENSITY', rx + 14, 94);
-    const dPct = Math.round(Math.max(0, Math.min(1, Number(lastAITelemetry?.dangerLevel) || 0)) * 100);
-    ctx.fillStyle = dPct > 70 ? '#fb7185' : dPct > 40 ? '#fbbf24' : '#34d399';
-    ctx.fillText(`${dPct}%`, rx + rw - 42, 94);
-    ctx.fillStyle = '#15213b';
-    ctx.fillRect(rx + 14, 105, rw - 28, 7);
-    ctx.fillStyle = dPct > 70 ? '#e11d48' : dPct > 40 ? '#fbbf24' : '#34d399';
-    ctx.fillRect(rx + 14, 105, ((rw - 28) * dPct) / 100, 7);
-
-    // Build Tree in Capture Panel
-    ctx.fillStyle = '#94a3b8';
-    ctx.fillText('LIVE BUILD TREE', rx + 14, 130);
-    let by = 150;
+    // Compact glowing Synergy stars right below Hull pips (pure game build identity, zero text wall)
     const syns = Array.isArray(p.synergies) ? p.synergies : [];
-    for (let i = 0; i < syns.length && by < 325; i += 1) {
-      ctx.fillStyle = '#fef08a';
-      ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`★ ${getUpgradeById(syns[i])?.name || syns[i]}`, rx + 14, by);
-      by += 17;
+    if (syns.length > 0) {
+      ctx.font = '700 10px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillStyle = '#fde68a';
+      const synLine = syns
+        .slice(0, 3)
+        .map((id) => `★ ${getUpgradeById(id)?.name || id}`)
+        .join('  ');
+      ctx.fillText(synLine, 1262, 78);
     }
-    const pacts = Array.isArray(p.pacts) ? p.pacts : [];
-    for (let i = 0; i < pacts.length && by < 325; i += 1) {
-      ctx.fillStyle = '#fda4af';
-      ctx.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`☠ ${getUpgradeById(pacts[i])?.name || pacts[i]}`, rx + 14, by);
-      by += 17;
-    }
-    const ascEntries = Object.entries(p.ascensions || {}).filter(([, v]) => v > 0);
-    for (let i = 0; i < ascEntries.length && by < 340; i += 1) {
-      const [id, v] = ascEntries[i];
-      const def = getUpgradeById(id);
-      ctx.fillStyle = '#fed7aa';
-      ctx.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`▲ ${def?.name || id} +${v}`, rx + 14, by);
-      by += 16;
-    }
-    const mods = Object.entries(p.upgrades || {})
-      .filter(([, v]) => v > 0)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 6);
-    for (let i = 0; i < mods.length && by < 355; i += 1) {
-      const [id, v] = mods[i];
-      const def = getUpgradeById(id);
-      ctx.fillStyle = '#7dd3fc';
-      ctx.font = '600 10.5px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText(`• ${def?.name || id} (${v}/${def?.maxStacks || 3})`, rx + 14, by);
-      by += 16;
-    }
-    if (syns.length === 0 && pacts.length === 0 && ascEntries.length === 0 && mods.length === 0) {
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
-      drawCaptureRoundedRect(ctx, rx + 14, 142, rw - 28, 48, 6);
+    ctx.restore();
+
+    // 3. Bottom-Left Non-Blocking Live Relic Dock (ONLY visible during live 9s mid-flight evolution!)
+    if (sim?.liveDraft && Array.isArray(sim.liveDraft.choices) && sim.liveDraft.choices.length > 0) {
+      const ld = sim.liveDraft;
+      const winnerIdx = computeLiveDraftWinner(sim);
+      const voteCounts = activeVoteState.votes || {};
+      const dx = 16;
+      const dw = 376;
+      const dh = 104;
+      const dy = 720 - dh - 28;
+      const secLeft = Math.max(0, ld.ticksLeft / 60);
+      const frac = Math.max(0, Math.min(1, ld.ticksLeft / Math.max(1, ld.maxTicks || 540)));
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(4, 9, 22, 0.78)';
+      drawCaptureRoundedRect(ctx, dx, dy, dw, dh, 8);
       ctx.fill();
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.24)';
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(56, 249, 255, 0.52)';
+      ctx.lineWidth = 1.2;
       ctx.stroke();
 
-      ctx.fillStyle = '#94a3b8';
-      ctx.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText('Awaiting Wave 1 Draft', rx + 24, 159);
-      ctx.fillStyle = '#7dd3fc';
-      ctx.font = '600 10px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText('0/6 Synergies · 18 Modules Pool', rx + 24, 177);
-    }
+      // Slim countdown bar across top
+      ctx.fillStyle = 'rgba(30, 41, 59, 0.75)';
+      ctx.fillRect(dx + 10, dy + 22, dw - 20, 3);
+      ctx.fillStyle = frac < 0.25 ? '#fbbf24' : accent;
+      ctx.fillRect(dx + 10, dy + 22, (dw - 20) * frac, 3);
 
-    // Live Viewer Votes Bar Section (visible directly on YouTube & Twitch video!)
-    ctx.fillStyle = '#94a3b8';
-    ctx.font = '800 10px ui-monospace, Menlo, Consolas, monospace';
-    ctx.fillText('LIVE VIEWER VOTES', rx + 14, 378);
-    const activeVoteEntries = Object.entries(voteCounts)
-      .filter(([, v]) => Number(v) > 0)
-      .sort((a, b) => Number(b[1]) - Number(a[1]))
-      .slice(0, 4);
-    const totalVoteSum = activeVoteEntries.reduce((acc, [, v]) => acc + Number(v), 0);
-    if (totalVoteSum > 0) {
-      for (let i = 0; i < activeVoteEntries.length; i += 1) {
-        const [cmd, cnt] = activeVoteEntries[i];
-        const vy = 398 + i * 20;
-        const pct = Math.min(1, Number(cnt) / totalVoteSum);
-        ctx.fillStyle = '#e2e8f0';
-        ctx.font = '700 10.5px ui-monospace, Menlo, Consolas, monospace';
-        ctx.fillText(cmd.slice(0, 10), rx + 14, vy);
-        ctx.fillStyle = '#16213e';
-        ctx.fillRect(rx + 84, vy - 5, 146, 9);
-        ctx.fillStyle = cmd.startsWith('!banish') ? '#fb7185' : cmd === '!reroll' ? '#fbbf24' : '#34d399';
-        ctx.fillRect(rx + 84, vy - 5, Math.max(4, Math.round(146 * pct)), 9);
-        ctx.fillStyle = '#cbd5e1';
-        ctx.fillText(String(cnt), rx + 238, vy);
+      ctx.textAlign = 'left';
+      ctx.font = '800 10px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillStyle = '#7dd3fc';
+      ctx.fillText('EVOLUTION READY · VOTE !1 !2 !3', dx + 12, dy + 12);
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillText(`${secLeft.toFixed(1)}s`, dx + dw - 12, dy + 12);
+
+      for (let i = 0; i < ld.choices.length; i += 1) {
+        const u = ld.choices[i];
+        const ry = dy + 38 + i * 21;
+        const isWin = i === winnerIdx;
+        const vCnt = Number(voteCounts[`!${i + 1}`]) || 0;
+        if (isWin) {
+          ctx.fillStyle = 'rgba(52, 211, 153, 0.16)';
+          drawCaptureRoundedRect(ctx, dx + 8, ry - 9, dw - 16, 18, 4);
+          ctx.fill();
+        }
+        ctx.textAlign = 'left';
+        ctx.font = isWin
+          ? '800 11px ui-monospace, Menlo, Consolas, monospace'
+          : '600 10.5px ui-monospace, Menlo, Consolas, monospace';
+        ctx.fillStyle = isWin ? '#6ee7b7' : u.tier === 2 ? '#fde68a' : '#cbd5e1';
+        const prefix = u.tier === 2 ? '★' : u.tier === 4 ? '☠' : '◆';
+        ctx.fillText(`[${i + 1}] ${prefix} ${String(u.name || '').slice(0, 28)}`, dx + 14, ry);
+
+        ctx.textAlign = 'right';
+        ctx.fillStyle = vCnt > 0 ? '#34d399' : '#94a3b8';
+        ctx.font = '700 10px ui-monospace, Menlo, Consolas, monospace';
+        ctx.fillText(vCnt > 0 ? `${vCnt}v` : (isWin ? 'LOCK' : ''), dx + dw - 14, ry);
       }
-    } else {
-      ctx.fillStyle = '#64748b';
-      ctx.font = '600 10.5px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText('Vote !1 !2 !3 !reroll · !aggro !boss', rx + 14, 398);
+      ctx.restore();
     }
 
-    // Live Chat in Capture Panel
-    ctx.fillStyle = '#94a3b8';
-    ctx.font = '800 10px ui-monospace, Menlo, Consolas, monospace';
-    ctx.fillText('LIVE VIEWER CHAT', rx + 14, 492);
-    if (liveChatItems.length === 0) {
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
-      drawCaptureRoundedRect(ctx, rx + 14, 506, rw - 28, 70, 6);
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(167, 139, 250, 0.28)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
+    // 4. Floating Live Viewer Action Callouts (ONLY when chat actually triggers !emp / !meteor / !overdrive / etc.!)
+    if (Array.isArray(sim?.viewerCallouts) && sim.viewerCallouts.length > 0) {
+      const baseCalloutY = sim?.liveDraft ? 558 : 668;
+      ctx.save();
+      ctx.textAlign = 'left';
+      for (let i = 0; i < Math.min(3, sim.viewerCallouts.length); i += 1) {
+        const vc = sim.viewerCallouts[i];
+        const alpha = Math.min(1, vc.ttlTicks / 36);
+        const cy = baseCalloutY - i * 24;
+        const label = `@${vc.user} ▸ ${vc.label}`;
+        ctx.font = '800 10.5px ui-monospace, Menlo, Consolas, monospace';
+        const pw = Math.min(340, Math.ceil(ctx.measureText(label).width) + 22);
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = 'rgba(5, 10, 24, 0.78)';
+        drawCaptureRoundedRect(ctx, 16, cy - 10, pw, 20, 5);
+        ctx.fill();
+        ctx.strokeStyle = vc.color || '#38f9ff';
+        ctx.lineWidth = 1.1;
+        ctx.stroke();
+        ctx.fillStyle = vc.color || '#7dd3fc';
+        ctx.fillText(label.slice(0, 44), 26, cy);
+      }
+      ctx.restore();
+    }
 
+    // 5. Whisper-Quiet Bottom-Right Command Hint & Playable Link (zero clutter, zero studio jargon)
+    ctx.save();
+    ctx.textAlign = 'right';
+    ctx.font = '600 10.5px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillStyle = 'rgba(203, 213, 225, 0.56)';
+    ctx.fillText(
+      '!overdrive · !emp · !chrono · !meteor · !surge · !aegis   |   usernamap.github.io/aether-rift',
+      1264,
+      706
+    );
+    ctx.restore();
+
+    // 6. Brief Quantum Re-Entry Transition (if vessel ever falls in deep Horizon)
+    if (appPhase === 'game_over' && broadcastRestartRemaining > 0) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(4, 7, 18, 0.76)';
+      drawCaptureRoundedRect(ctx, 410, 286, 460, 148, 12);
+      ctx.fill();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.textAlign = 'center';
+      ctx.fillStyle = accent;
+      ctx.font = '800 13px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`VESSEL LOST · LEVEL ${sim?.odysseyLevel || sim?.wave || 1}`, 640, 322);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '800 22px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`SCORE ${formatScore(sim?.score || 0)}`, 640, 360);
       ctx.fillStyle = '#cbd5e1';
-      ctx.font = '700 10.5px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText('YouTube & Twitch Live Chat Ready', rx + 24, 524);
-      ctx.fillStyle = '#7dd3fc';
-      ctx.font = '600 10px ui-monospace, Menlo, Consolas, monospace';
-      ctx.fillText('Type !1 !2 !3 !reroll !banish', rx + 24, 544);
-      ctx.fillStyle = '#a78bfa';
-      ctx.fillText('!aggro !graze !survive !boss', rx + 24, 562);
-    } else {
-      for (let i = 0; i < Math.min(5, liveChatItems.length); i += 1) {
-        const msg = liveChatItems[i];
-        ctx.fillStyle = msg.platform === 'youtube' ? '#fda4af' : '#ddd6fe';
-        ctx.font = '700 10.5px ui-monospace, Menlo, Consolas, monospace';
-        const prefix = msg.platform === 'youtube' ? '[YT]' : '[TTV]';
-        ctx.fillText(`${prefix} ${msg.user}: ${msg.text}`.slice(0, 36), rx + 14, 514 + i * 20);
-      }
+      ctx.font = '700 12px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(`LAUNCHING NEXT EXPEDITION IN ${broadcastRestartRemaining}s…`, 640, 398);
+      ctx.restore();
     }
-
-    // Marathon Footer in Capture Panel
-    ctx.fillStyle = '#060a16';
-    ctx.fillRect(rx + 10, 646, rw - 20, 52);
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
-    ctx.strokeRect(rx + 10, 646, rw - 20, 52);
-    ctx.fillStyle = '#7dd3fc';
-    ctx.font = '800 11px ui-monospace, Menlo, Consolas, monospace';
-    ctx.fillText(
-      `RUN #${Math.max(1, marathonStats.runNumber)} · BEST W${Math.max(marathonStats.bestWave, sim?.wave || 1)}`,
-      rx + 20,
-      664
-    );
-    ctx.fillStyle = '#fbbf24';
-    ctx.fillText(
-      `BEST ${formatScore(Math.max(marathonStats.bestScore, sim?.score || 0))} · ${(sim?.stateHash || '00000000').slice(0, 8)}`,
-      rx + 20,
-      682
-    );
 
     ctx.restore();
   }
@@ -2433,6 +2193,7 @@ function initApp() {
       seed: seedUint32,
       difficulty,
       mode,
+      continuousFlow: Boolean(opts.continuousFlow || mode === 'odyssey' || isBroadcastMode),
     });
     recorder = new ReplayRecorder({
       seed: seedUint32,
@@ -2481,7 +2242,7 @@ function initApp() {
       difficulty,
     });
 
-    document.title = `Wave 1 | AETHER RIFT v2.0`;
+    document.title = `Level 1 | AETHER RIFT`;
     announce(
       `Run started. ${formatModeLabel(mode)} mode, ${formatDifficultyLabel(difficulty)} difficulty, ${aiEnabled ? 'AI Dual-Brain Pilot' : 'Human Pilot'}, Wave 1.`
     );
@@ -3727,6 +3488,19 @@ function initApp() {
 
   // Keyboard shortcuts for Upgrade Draft (1/2/3 pick, R reroll, B banish) & Anomaly (1/2)
   window.addEventListener('keydown', (e) => {
+    if (activeSim?.continuousFlow && activeSim.liveDraft && appPhase === 'playing') {
+      if (e.key === '1' || e.key === '2' || e.key === '3') {
+        e.preventDefault();
+        resolveLiveDraft(activeSim, Number(e.key) - 1, pendingEvents);
+        return;
+      }
+      if ((e.key === 'r' || e.key === 'R') && !e.repeat) {
+        e.preventDefault();
+        rerollLiveDraft(activeSim, pendingEvents);
+        return;
+      }
+    }
+
     if (dialogUpgrade.open && activeSim?.status === 'upgrade_draft') {
       if (e.key === '1' || e.key === '2' || e.key === '3') {
         e.preventDefault();
@@ -3928,7 +3702,9 @@ function initApp() {
           wave: sim.wave,
         });
       } else if (ev.type === 'wave_start' && sim.wave > 1) {
-        document.title = `Wave ${sim.wave} | AETHER RIFT v2.0`;
+        document.title = sim.continuousFlow
+          ? `Level ${sim.odysseyLevel || 1} | AETHER RIFT`
+          : `Wave ${sim.wave} | AETHER RIFT`;
       }
     }
 
@@ -4020,6 +3796,13 @@ function initApp() {
         announceNotableEvents(frameEvents, activeSim);
       }
       audio.updateAmbience(activeSim);
+
+      // Zero-Pause Live Relic Auto-Resolution when 9s countdown reaches 0 (mid-flight!)
+      if (activeSim.continuousFlow && activeSim.liveDraft && activeSim.liveDraft.ticksLeft <= 0) {
+        const winnerIdx = computeLiveDraftWinner(activeSim);
+        resolveLiveDraft(activeSim, winnerIdx, frameEvents);
+        sendBridgeMessage({ type: 'draft_resolved' });
+      }
 
       if (activeSim.status === 'anomaly_event') {
         openAnomalyDialog();
@@ -4287,13 +4070,14 @@ function initApp() {
 
   if (isBroadcastMode) {
     document.body.dataset.broadcast = 'true';
-    broadcastSidebar.hidden = false;
+    if (broadcastSidebar) broadcastSidebar.hidden = true;
     aiEnabled = true;
     syncAiButtonUI();
     handleResize();
     audio.unlock();
     startRun({
-      mode: currentRunConfig.mode,
+      mode: 'odyssey',
+      continuousFlow: true,
       difficulty: currentRunConfig.difficulty,
       seed: urlSeedParam || undefined,
       agentMode: true,

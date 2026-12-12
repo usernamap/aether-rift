@@ -199,7 +199,7 @@ export function createAIPilot({ posture = AI_POSTURES.AGGRESSIVE, personality = 
     _lUrgency: new Float64Array(MAX_TRACKED_LASERS),
     _lActive: new Uint8Array(MAX_TRACKED_LASERS),
 
-    _hKind: new Uint8Array(MAX_TRACKED_HAZARDS), // 0=solar_flare, 1=phase_rift, 2=temporal_drift
+    _hKind: new Uint8Array(MAX_TRACKED_HAZARDS), // 0=beam(solar_flare/pulsar/laser_gate), 1=phase_rift, 2=temporal_drift, 3=shockwave_ring, 4=meteor, 5=aegis_pod
     _hX: new Float64Array(MAX_TRACKED_HAZARDS),
     _hY: new Float64Array(MAX_TRACKED_HAZARDS),
     _hX1: new Float64Array(MAX_TRACKED_HAZARDS),
@@ -207,6 +207,10 @@ export function createAIPilot({ posture = AI_POSTURES.AGGRESSIVE, personality = 
     _hX2: new Float64Array(MAX_TRACKED_HAZARDS),
     _hY2: new Float64Array(MAX_TRACKED_HAZARDS),
     _hR: new Float64Array(MAX_TRACKED_HAZARDS),
+    _hGapAngle: new Float64Array(MAX_TRACKED_HAZARDS),
+    _hGapArc: new Float64Array(MAX_TRACKED_HAZARDS),
+    _hVx: new Float64Array(MAX_TRACKED_HAZARDS),
+    _hVy: new Float64Array(MAX_TRACKED_HAZARDS),
     _hActive: new Uint8Array(MAX_TRACKED_HAZARDS),
 
     _eX: new Float64Array(MAX_TRACKED_ENEMIES),
@@ -501,29 +505,53 @@ function collectThreats(sim, pilot, px, py, timeScale) {
   const hX2 = pilot._hX2;
   const hY2 = pilot._hY2;
   const hR = pilot._hR;
+  const hGapAngle = pilot._hGapAngle;
+  const hGapArc = pilot._hGapArc;
+  const hVx = pilot._hVx;
+  const hVy = pilot._hVy;
   const hActive = pilot._hActive;
 
   if (Array.isArray(hazards)) {
     for (let i = 0; i < hazards.length && hCount < MAX_TRACKED_HAZARDS; i += 1) {
       const h = hazards[i];
       if (!h || h.dead) continue;
-      if (h.kind === 'solar_flare') {
+      if (h.kind === 'solar_flare' || h.kind === 'pulsar_beam' || h.kind === 'laser_gate') {
         hKind[hCount] = 0;
         const len = h.length || 1600;
-        const cosA = Math.cos(h.angle || 0);
-        const sinA = Math.sin(h.angle || 0);
+        const futAng = (h.angle || 0) + (h.angularVel || 0) * MID_LOOKAHEAD_SEC * timeScale;
+        const cosA = Math.cos(futAng);
+        const sinA = Math.sin(futAng);
         hX[hCount] = h.x;
         hY[hCount] = h.y;
-        hX1[hCount] = h.x1 !== undefined ? h.x1 : h.x - cosA * len * 0.5;
-        hY1[hCount] = h.y1 !== undefined ? h.y1 : h.y - sinA * len * 0.5;
-        hX2[hCount] = h.x2 !== undefined ? h.x2 : h.x + cosA * len * 0.5;
-        hY2[hCount] = h.y2 !== undefined ? h.y2 : h.y + sinA * len * 0.5;
-        hR[hCount] = (h.width || h.radius || 52) * 0.5;
+        hX1[hCount] = h.x - cosA * len * 0.5;
+        hY1[hCount] = h.y - sinA * len * 0.5;
+        hX2[hCount] = h.x + cosA * len * 0.5;
+        hY2[hCount] = h.y + sinA * len * 0.5;
+        hR[hCount] = (h.width || h.radius || 46) * 0.5;
       } else if (h.kind === 'phase_rift') {
         hKind[hCount] = 1;
         hX[hCount] = h.x;
         hY[hCount] = h.y;
         hR[hCount] = h.radius || 62;
+      } else if (h.kind === 'shockwave_ring') {
+        hKind[hCount] = 3;
+        hX[hCount] = h.x;
+        hY[hCount] = h.y;
+        hR[hCount] = (h.radius || 28) + (h.state === 'active' ? (h.expandSpeed || 200) * MID_LOOKAHEAD_SEC * timeScale : 0);
+        hGapAngle[hCount] = h.gapAngle || 0;
+        hGapArc[hCount] = h.gapArc || 0.72;
+      } else if (h.kind === 'meteor') {
+        hKind[hCount] = 4;
+        hX[hCount] = h.x;
+        hY[hCount] = h.y;
+        hVx[hCount] = (h.vx || 0) * timeScale;
+        hVy[hCount] = (h.vy || 0) * timeScale;
+        hR[hCount] = h.radius || 22;
+      } else if (h.kind === 'aegis_pod') {
+        hKind[hCount] = 5;
+        hX[hCount] = h.x;
+        hY[hCount] = h.y;
+        hR[hCount] = h.radius || 22;
       } else {
         hKind[hCount] = 2; // temporal_drift
         hX[hCount] = h.x;
@@ -890,6 +918,10 @@ export function computeAIInput(sim, pilot) {
   const hX2 = activePilot._hX2;
   const hY2 = activePilot._hY2;
   const hR = activePilot._hR;
+  const hGapAngle = activePilot._hGapAngle;
+  const hGapArc = activePilot._hGapArc;
+  const hVx = activePilot._hVx;
+  const hVy = activePilot._hVy;
   const hActive = activePilot._hActive;
 
   const eX = activePilot._eX;
@@ -1040,6 +1072,46 @@ export function computeAIInput(sim, pilot) {
             hazardImmediateDanger = Math.max(hazardImmediateDanger, 0.65);
           }
         }
+      } else if (kind === 3) {
+        // shockwave_ring: steer smoothly through the safe harmonic gap angle!
+        const dx2 = x2 - hX[i];
+        const dy2 = y2 - hY[i];
+        const dist = Math.sqrt(dx2 * dx2 + dy2 * dy2);
+        const ringR = hR[i];
+        const radialDiff = Math.abs(dist - ringR);
+        const pAng = Math.atan2(dy2, dx2);
+        let angDiff = Math.abs(pAng - hGapAngle[i]) % TWO_PI;
+        if (angDiff > Math.PI) angDiff = TWO_PI - angDiff;
+        const safeGap = angDiff <= hGapArc[i] * 0.42;
+        if (!safeGap && radialDiff < playerR + 48) {
+          score -= (active ? 2100 : 800) + (playerR + 48 - radialDiff) * 44;
+          if (c === 0 && active && radialDiff < playerR + 28) {
+            hazardImmediateDanger = Math.max(hazardImmediateDanger, 0.92);
+          }
+        } else if (radialDiff < 140) {
+          // Strongly reward aligning with the harmonic gap so the AI threads shockwaves smoothly!
+          score += Math.max(0, 1 - angDiff / Math.PI) * 140;
+        }
+      } else if (kind === 4) {
+        // meteor trajectory avoidance
+        const mx2 = hX[i] + hVx[i] * MID_LOOKAHEAD_SEC;
+        const my2 = hY[i] + hVy[i] * MID_LOOKAHEAD_SEC;
+        const dSq = pointToSegmentDistSq(x2, y2, hX[i], hY[i], mx2, my2);
+        const safeR = hR[i] + playerR + 26;
+        if (dSq < safeR * safeR) {
+          const dist = Math.sqrt(dSq);
+          score -= 1900 + (safeR - dist) * 48;
+          if (c === 0 && dist < hR[i] + playerR + 14) {
+            hazardImmediateDanger = Math.max(hazardImmediateDanger, 0.9);
+          }
+        }
+      } else if (kind === 5) {
+        // aegis_pod collectible! Swoop in to catch chat-dropped shield pods cleanly
+        const dx2 = x2 - hX[i];
+        const dy2 = y2 - hY[i];
+        const dist = Math.sqrt(dx2 * dx2 + dy2 * dy2);
+        const needWeight = p.hp < p.maxHp || (p.aegisShield || 0) < 3 ? 210 : 75;
+        score += Math.max(0, 1 - dist / 520) * needWeight;
       } else {
         // temporal_drift slow field awareness (avoid getting bogged down near bullets)
         const safeR = hR[i] + playerR;

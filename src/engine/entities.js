@@ -406,6 +406,17 @@ export function createLaser(
   };
 }
 
+const VALID_HAZARD_KINDS = new Set([
+  'solar_flare',
+  'phase_rift',
+  'temporal_drift',
+  'pulsar_beam',
+  'shockwave_ring',
+  'laser_gate',
+  'meteor',
+  'aegis_pod',
+]);
+
 export function createHazard(
   id,
   kind,
@@ -415,36 +426,58 @@ export function createHazard(
   radius = 90,
   width = 46,
   telegraphTicks = 60,
-  activeTicks = 120
+  activeTicks = 120,
+  extra = null
 ) {
-  const resolvedKind =
-    kind === 'solar_flare' || kind === 'phase_rift' || kind === 'temporal_drift'
-      ? kind
-      : 'solar_flare';
+  const resolvedKind = VALID_HAZARD_KINDS.has(kind) ? kind : 'solar_flare';
   const isTelegraph = telegraphTicks > 0;
   const color =
     resolvedKind === 'solar_flare'
       ? '#ff8a3d'
       : resolvedKind === 'phase_rift'
         ? '#2ef2b8'
-        : '#9cd8ff';
-  const length = resolvedKind === 'solar_flare' ? 1600 : 0;
+        : resolvedKind === 'pulsar_beam'
+          ? '#a78bfa'
+          : resolvedKind === 'shockwave_ring'
+            ? '#22d3ee'
+            : resolvedKind === 'laser_gate'
+              ? '#34d399'
+              : resolvedKind === 'meteor'
+                ? '#ff9d3b'
+                : resolvedKind === 'aegis_pod'
+                  ? '#34d399'
+                  : '#9cd8ff';
+  const isBeam =
+    resolvedKind === 'solar_flare' ||
+    resolvedKind === 'pulsar_beam' ||
+    resolvedKind === 'laser_gate';
+  const length = isBeam ? 1600 : 0;
   const cosA = Math.cos(angle);
   const sinA = Math.sin(angle);
+  const ex = extra && typeof extra === 'object' ? extra : {};
 
   return {
     id,
     kind: resolvedKind,
     x,
     y,
-    x1: resolvedKind === 'solar_flare' ? x - cosA * (length * 0.5) : x,
-    y1: resolvedKind === 'solar_flare' ? y - sinA * (length * 0.5) : y,
-    x2: resolvedKind === 'solar_flare' ? x + cosA * (length * 0.5) : x,
-    y2: resolvedKind === 'solar_flare' ? y + sinA * (length * 0.5) : y,
+    vx: Number.isFinite(ex.vx) ? ex.vx : 0,
+    vy: Number.isFinite(ex.vy) ? ex.vy : 0,
+    x1: isBeam ? x - cosA * (length * 0.5) : x,
+    y1: isBeam ? y - sinA * (length * 0.5) : y,
+    x2: isBeam ? x + cosA * (length * 0.5) : x,
+    y2: isBeam ? y + sinA * (length * 0.5) : y,
     angle,
+    angularVel: Number.isFinite(ex.angularVel) ? ex.angularVel : 0,
     length,
     radius,
+    maxRadius: Number.isFinite(ex.maxRadius) ? ex.maxRadius : 780,
+    expandSpeed: Number.isFinite(ex.expandSpeed) ? ex.expandSpeed : 210,
+    ringWidth: Number.isFinite(ex.ringWidth) ? ex.ringWidth : 24,
+    gapAngle: Number.isFinite(ex.gapAngle) ? ex.gapAngle : 0,
+    gapArc: Number.isFinite(ex.gapArc) ? ex.gapArc : 0.78,
     width,
+    ownerLabel: typeof ex.ownerLabel === 'string' ? ex.ownerLabel : '',
     state: isTelegraph ? 'telegraph' : 'active',
     telegraphTicks,
     maxTelegraphTicks: telegraphTicks,
@@ -455,7 +488,7 @@ export function createHazard(
     pulseTimer: 0,
     age: 0,
     grazed: false,
-    color,
+    color: ex.color || color,
     dead: false,
   };
 }

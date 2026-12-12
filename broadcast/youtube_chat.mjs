@@ -23,6 +23,22 @@ const OAUTH_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const YT_API_BASE = 'https://www.googleapis.com/youtube/v3';
 const YT_CHAT_SCOPE = 'https://www.googleapis.com/auth/youtube.force-ssl';
 
+const WORLD_EVENT_ALIASES = Object.freeze({
+  '!overdrive': { eventId: 'overdrive', command: '!overdrive', label: 'Overdrive Surge' },
+  '!boost': { eventId: 'overdrive', command: '!overdrive', label: 'Overdrive Surge' },
+  '!emp': { eventId: 'emp', command: '!emp', label: 'EMP Nova' },
+  '!nova': { eventId: 'emp', command: '!emp', label: 'EMP Nova' },
+  '!chrono': { eventId: 'chrono', command: '!chrono', label: 'Chrono Dilation' },
+  '!slow': { eventId: 'chrono', command: '!chrono', label: 'Chrono Dilation' },
+  '!meteor': { eventId: 'meteor', command: '!meteor', label: 'Comet Barrage' },
+  '!comet': { eventId: 'meteor', command: '!meteor', label: 'Comet Barrage' },
+  '!surge': { eventId: 'surge', command: '!surge', label: 'Hunter Surge' },
+  '!chaos': { eventId: 'surge', command: '!surge', label: 'Hunter Surge' },
+  '!aegis': { eventId: 'aegis', command: '!aegis', label: 'Aegis Repair Drop' },
+  '!heal': { eventId: 'aegis', command: '!aegis', label: 'Aegis Repair Drop' },
+  '!shield': { eventId: 'aegis', command: '!aegis', label: 'Aegis Repair Drop' },
+});
+
 const POSTURE_ALIASES = Object.freeze({
   '!aggro': { posture: 'AGGRESSIVE', command: '!aggro', label: 'Aggressive Posture' },
   '!aggressive': { posture: 'AGGRESSIVE', command: '!aggro', label: 'Aggressive Posture' },
@@ -122,6 +138,20 @@ export function parseChatCommand(text) {
       index: null,
       command: postureEntry.command,
       label: postureEntry.label,
+      raw: trimmed,
+    };
+  }
+
+  // Real-time non-interruptive world events: !overdrive, !emp, !chrono, !meteor, !surge, !aegis
+  const eventEntry = WORLD_EVENT_ALIASES[head];
+  if (eventEntry) {
+    return {
+      kind: 'event',
+      type: 'event',
+      eventId: eventEntry.eventId,
+      index: null,
+      command: eventEntry.command,
+      label: eventEntry.label,
       raw: trimmed,
     };
   }

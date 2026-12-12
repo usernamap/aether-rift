@@ -68,7 +68,12 @@ import {
   checkLoreUnlocks,
   getLoreById,
 } from './narrative.js';
-import { spawnWaveEntities, spawnEnemyAtSafeEdge } from './waves.js';
+import {
+  ODYSSEY_STAGES_PER_LEVEL,
+  CHAT_WORLD_EVENTS,
+  getOdysseyLevelSpec,
+} from './odyssey.js';
+import { spawnWaveEntities, spawnOdysseyStage, spawnEnemyAtSafeEdge } from './waves.js';
 import {
   updateBoss,
   damageBossCore,
@@ -132,7 +137,8 @@ function getTotalScoreMul(sim) {
   const diffMul = sim.difficultyConfig?.scoreMul ?? 1.0;
   const mutMul = sim.activeMutator?.scoreMul ?? 1.0;
   const playerMul = getPlayerScoreMultiplier(sim.player);
-  return diffMul * mutMul * playerMul;
+  const overdriveMul = sim.overdriveTicks > 0 ? 1.5 : 1.0;
+  return diffMul * mutMul * playerMul * overdriveMul;
 }
 
 function syncSimMeta(sim) {
@@ -786,10 +792,11 @@ function firePlayerWeapon(sim, eventsOut) {
   const horizonSyn = hasSynergy(p, 'syn_horizon_cannon');
 
   const baseInterval = forkedStacks >= 3 ? 5 : (forkedStacks === 2 ? 6 : 7);
-  const fireRateMul = getPlayerFireRateMultiplier(p);
+  const overdriveRate = sim.overdriveTicks > 0 ? 1.45 : 1.0;
+  const fireRateMul = getPlayerFireRateMultiplier(p) * overdriveRate;
   const fireInterval = Math.max(2, Math.round(baseInterval / Math.max(0.5, fireRateMul)));
 
-  let baseDamage = 16 * getPlayerDamageMultiplier(p);
+  let baseDamage = 16 * getPlayerDamageMultiplier(p) * (sim.overdriveTicks > 0 ? 1.2 : 1.0);
   if (voidAnchorStacks > 0 && isNearAnyWell(sim, p.x, p.y, 1.5)) {
     baseDamage *= 1 + 0.14 * voidAnchorStacks;
   }
@@ -1500,12 +1507,11 @@ function updateEnemies(sim, effDt, eventsOut) {
   }
 }
 
-function spawnBiomeHazard(sim, eventsOut) {
-  const hazardKind = sim.biome?.hazard || 'gravity_surge';
+function spawnSpecificHazard(sim, hazardKind, eventsOut) {
   const p = sim.player;
 
   if (hazardKind === 'gravity_surge') {
-    if (sim.wave < 2) return;
+    if (!sim.continuousFlow && sim.wave < 2) return;
     const angle = sim.prng.range(0, TWO_PI);
     const dist = sim.prng.range(185, 310);
     const wx = clamp(p.x + Math.cos(angle) * dist, 150, ARENA_W - 150);
@@ -1524,10 +1530,71 @@ function spawnBiomeHazard(sim, eventsOut) {
     return;
   }
 
+  if (hazardKind === 'pulsar_beam') {
+    const cx = clamp(ARENA_W * 0.5 + sim.prng.range(-240, 240), 220, ARENA_W - 220);
+    const cy = clamp(ARENA_H * 0.5 + sim.prng.range(-130, 130), 160, ARENA_H - 160);
+    const startAng = sim.prng.range(0, TWO_PI);
+    const dir = sim.prng.next() < 0.5 ? 1 : -1;
+    const hz = createHazard(sim.nextEntityId++, 'pulsar_beam', cx, cy, startAng, 26, 30, 62, 165, {
+      angularVel: dir * (0.48 + Math.min(0.35, (sim.loopCount - 1) * 0.12)),
+      color: '#a78bfa',
+    });
+    pushHazardCapped(sim, hz);
+    return;
+  }
+
+  if (hazardKind === 'shockwave_ring') {
+    const cx = clamp(ARENA_W * 0.5 + sim.prng.range(-260, 260), 220, ARENA_W - 220);
+    const cy = clamp(ARENA_H * 0.5 + sim.prng.range(-140, 140), 160, ARENA_H - 160);
+    const gapAngle = Math.atan2(p.y - cy, p.x - cx) + sim.prng.range(-0.9, 0.9);
+    const hz = createHazard(sim.nextEntityId++, 'shockwave_ring', cx, cy, 0, 28, 24, 46, 210, {
+      expandSpeed: 195 + Math.min(90, (sim.odysseyLevel || sim.wave) * 7),
+      maxRadius: 820,
+      ringWidth: 24,
+      gapAngle,
+      gapArc: Math.max(0.58, 0.86 - (sim.loopCount - 1) * 0.08),
+      color: sim.biome?.accent || '#22d3ee',
+    });
+    pushHazardCapped(sim, hz);
+    return;
+  }
+
+  if (hazardKind === 'laser_gate') {
+    const horizontal = sim.prng.next() < 0.5;
+    const x = horizontal ? ARENA_W * 0.5 : clamp(p.x + sim.prng.range(-190, 190), 140, ARENA_W - 140);
+    const y = horizontal ? clamp(p.y + sim.prng.range(-150, 150), 110, ARENA_H - 110) : ARENA_H * 0.5;
+    const angle = horizontal ? 0 : Math.PI * 0.5;
+    const hz = createHazard(sim.nextEntityId++, 'laser_gate', x, y, angle, 0, 28, 54, 76, {
+      color: '#2ef2b8',
+    });
+    pushHazardCapped(sim, hz);
+    return;
+  }
+
+  if (hazardKind === 'meteor_shower') {
+    const count = 2;
+    for (let m = 0; m < count; m++) {
+      const fromTop = sim.prng.next() < 0.65;
+      const sx = fromTop ? sim.prng.range(80, ARENA_W - 80) : (sim.prng.next() < 0.5 ? -20 : ARENA_W + 20);
+      const sy = fromTop ? -20 : sim.prng.range(60, ARENA_H * 0.6);
+      const tx = sim.prng.range(180, ARENA_W - 180);
+      const ty = sim.prng.range(220, ARENA_H - 120);
+      const ang = Math.atan2(ty - sy, tx - sx);
+      const spd = sim.prng.range(360, 480);
+      const hz = createHazard(sim.nextEntityId++, 'meteor', sx, sy, ang, 20, 0, 18, 220, {
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        color: '#ff9d3b',
+      });
+      pushHazardCapped(sim, hz);
+    }
+    return;
+  }
+
   let kind = 'solar_flare';
   if (hazardKind === 'solar_flare') {
     kind = 'solar_flare';
-  } else if (hazardKind === 'phase_rifts') {
+  } else if (hazardKind === 'phase_rifts' || hazardKind === 'phase_rift') {
     kind = 'phase_rift';
   } else if (hazardKind === 'temporal_drift') {
     kind = 'temporal_drift';
@@ -1562,17 +1629,31 @@ function spawnBiomeHazard(sim, eventsOut) {
   }
 }
 
+function spawnBiomeHazard(sim, eventsOut) {
+  const primary = sim.biome?.hazard || 'gravity_surge';
+  if (sim.continuousFlow && sim.biome?.secondaryHazard && (sim.biome.dualHazards || sim.odysseyStage >= 2)) {
+    const useSecondary = sim.prng.next() < (sim.biome.dualHazards ? 0.48 : 0.34);
+    spawnSpecificHazard(sim, useSecondary ? sim.biome.secondaryHazard : primary, eventsOut);
+    return;
+  }
+  spawnSpecificHazard(sim, primary, eventsOut);
+}
+
 function updateBiomeHazards(sim, effDt, eventsOut) {
   if (!Array.isArray(sim.hazards)) {
     sim.hazards = [];
   }
 
-  // Spawn periodic biome hazards on wave 2+ while combat is active
-  if (sim.wave >= 2 && !sim._waveCleared) {
+  // Spawn periodic biome hazards (wave 2+ in arcade, or immediately in Odyssey!)
+  if ((sim.continuousFlow || sim.wave >= 2) && !sim._waveCleared) {
     sim.hazardTimer -= effDt;
     if (sim.hazardTimer <= 0) {
-      const loopRed = Math.min(2.2, (sim.loopCount - 1) * 0.6);
-      sim.hazardTimer = Math.max(3.0, 6.2 - loopRed);
+      if (sim.continuousFlow && sim.odysseySpec) {
+        sim.hazardTimer = Math.max(2.1, sim.odysseySpec.hazardCadenceSec * (sim.odysseyStage >= 3 ? 0.78 : 1.0));
+      } else {
+        const loopRed = Math.min(2.2, (sim.loopCount - 1) * 0.6);
+        sim.hazardTimer = Math.max(3.0, 6.2 - loopRed);
+      }
       spawnBiomeHazard(sim, eventsOut);
     }
   }
@@ -1622,7 +1703,17 @@ function updateBiomeHazards(sim, effDt, eventsOut) {
       continue;
     }
 
-    if (hz.kind === 'solar_flare') {
+    if (hz.kind === 'solar_flare' || hz.kind === 'laser_gate' || hz.kind === 'pulsar_beam') {
+      if (hz.kind === 'pulsar_beam' && hz.angularVel) {
+        hz.angle += hz.angularVel * effDt;
+        const halfL = (hz.length || 1600) * 0.5;
+        const cosA = Math.cos(hz.angle);
+        const sinA = Math.sin(hz.angle);
+        hz.x1 = hz.x - cosA * halfL;
+        hz.y1 = hz.y - sinA * halfL;
+        hz.x2 = hz.x + cosA * halfL;
+        hz.y2 = hz.y + sinA * halfL;
+      }
       const distSq = pointToSegmentDistSq(p.x, p.y, hz.x1, hz.y1, hz.x2, hz.y2);
       const hitR = PLAYER_RADIUS + hz.width * 0.42;
       const grazeR = grazeRadius + hz.width * 0.46;
@@ -1636,6 +1727,103 @@ function updateBiomeHazards(sim, effDt, eventsOut) {
       } else if (!hz.grazed && distSq <= grazeR * grazeR) {
         hz.grazed = true;
         handlePlayerGraze(sim, p.x, p.y, eventsOut);
+      }
+    } else if (hz.kind === 'shockwave_ring') {
+      hz.radius += (hz.expandSpeed || 200) * effDt;
+      if (hz.radius >= (hz.maxRadius || 820)) {
+        hz.dead = true;
+        continue;
+      }
+      const dx = p.x - hz.x;
+      const dy = p.y - hz.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      const ringBand = (hz.ringWidth || 24) * 0.5;
+      const radialDiff = Math.abs(dist - hz.radius);
+      // Check whether player angle lies inside the safe harmonic opening gap
+      const pAng = Math.atan2(dy, dx);
+      let angDiff = Math.abs(pAng - (hz.gapAngle || 0)) % TWO_PI;
+      if (angDiff > Math.PI) angDiff = TWO_PI - angDiff;
+      const inSafeGap = angDiff <= (hz.gapArc || 0.72) * 0.5;
+      if (!inSafeGap) {
+        if (radialDiff <= PLAYER_RADIUS + ringBand * 0.72) {
+          if (p.invulnTicks <= 0) {
+            damagePlayer(sim, 1, p.x, p.y, eventsOut);
+          } else if (!hz.grazed) {
+            hz.grazed = true;
+            handlePlayerGraze(sim, p.x, p.y, eventsOut);
+          }
+        } else if (!hz.grazed && radialDiff <= grazeRadius + ringBand) {
+          hz.grazed = true;
+          handlePlayerGraze(sim, p.x, p.y, eventsOut);
+        }
+      }
+    } else if (hz.kind === 'meteor') {
+      hz.x += hz.vx * effDt;
+      hz.y += hz.vy * effDt;
+      if (hz.x < -80 || hz.x > ARENA_W + 80 || hz.y < -80 || hz.y > ARENA_H + 80) {
+        hz.dead = true;
+        continue;
+      }
+      // Meteors smash enemies & boss for exhilarating environmental destruction!
+      for (let ei = 0; ei < sim.enemies.length; ei++) {
+        const e = sim.enemies[ei];
+        if (!e || e.dead) continue;
+        const edx = e.x - hz.x;
+        const edy = e.y - hz.y;
+        const hitDist = (e.radius || 16) + hz.radius;
+        if (edx * edx + edy * edy <= hitDist * hitDist) {
+          damageEnemy(sim, e, 85, hz.vx, hz.vy, eventsOut, true);
+        }
+      }
+      if (sim.boss && !sim.boss.dead) {
+        const bdx = sim.boss.x - hz.x;
+        const bdy = sim.boss.y - hz.y;
+        const bHit = (sim.boss.radius || 44) + hz.radius;
+        if (bdx * bdx + bdy * bdy <= bHit * bHit) {
+          damageBossCore(sim, sim.boss, 65, eventsOut);
+          hz.dead = true;
+          continue;
+        }
+      }
+      const pdx = p.x - hz.x;
+      const pdy = p.y - hz.y;
+      const pDistSq = pdx * pdx + pdy * pdy;
+      const pHit = PLAYER_RADIUS + hz.radius * 0.85;
+      const pGraze = grazeRadius + hz.radius;
+      if (pDistSq <= pHit * pHit) {
+        if (p.invulnTicks <= 0) {
+          damagePlayer(sim, 1, p.x, p.y, eventsOut);
+        } else if (!hz.grazed) {
+          hz.grazed = true;
+          handlePlayerGraze(sim, p.x, p.y, eventsOut);
+        }
+      } else if (!hz.grazed && pDistSq <= pGraze * pGraze) {
+        hz.grazed = true;
+        handlePlayerGraze(sim, p.x, p.y, eventsOut);
+      }
+    } else if (hz.kind === 'aegis_pod') {
+      // Gentle orbital bobbing until collected by the player/AI
+      hz.x = clamp(hz.x + Math.cos(hz.age * 0.05) * 18 * FIXED_DT, 90, ARENA_W - 90);
+      hz.y = clamp(hz.y + Math.sin(hz.age * 0.07) * 18 * FIXED_DT, 90, ARENA_H - 90);
+      const pdx = p.x - hz.x;
+      const pdy = p.y - hz.y;
+      const pickupR = PLAYER_RADIUS + (hz.radius || 22) + 16;
+      if (pdx * pdx + pdy * pdy <= pickupR * pickupR) {
+        hz.dead = true;
+        p.aegisShield = Math.min(6, (p.aegisShield || 0) + 1);
+        if (p.hp < p.maxHp) {
+          p.hp = Math.min(p.maxHp, p.hp + 1);
+        }
+        sim.score += Math.round(1500 * getTotalScoreMul(sim));
+        sim.shakeIntensity = Math.max(sim.shakeIntensity, 5);
+        eventsOut.push({
+          type: 'aegis_collect',
+          x: hz.x,
+          y: hz.y,
+          color: '#34d399',
+          intensity: 1.5,
+          label: hz.ownerLabel || 'AEGIS DROP',
+        });
       }
     } else if (hz.kind === 'phase_rift') {
       hz.pulseTimer += sim.timeScale;
@@ -2322,17 +2510,34 @@ function openUpgradeDraft(sim, eventsOut) {
   });
 }
 
-export function createSimulation({ seed = 1337, difficulty = 'standard', mode = 'arcade' } = {}) {
+export function createSimulation({
+  seed = 1337,
+  difficulty = 'standard',
+  mode = 'arcade',
+  continuousFlow = false,
+} = {}) {
   const normalizedSeed = (seed === undefined || seed === null ? 1337 : seed) >>> 0;
   const diffKey = DIFFICULTIES[difficulty] ? difficulty : 'standard';
   const difficultyConfig = DIFFICULTIES[diffKey];
   const player = createPlayer(difficultyConfig);
+  const resolvedMode = mode || 'arcade';
+  const isContinuous = Boolean(continuousFlow || resolvedMode === 'odyssey');
 
   const sim = {
     seed: normalizedSeed,
     difficulty: diffKey,
     difficultyConfig,
-    mode: mode || 'arcade',
+    mode: resolvedMode,
+    continuousFlow: isContinuous,
+    odysseyLevel: isContinuous ? 1 : 0,
+    odysseyStage: isContinuous ? 1 : 0,
+    odysseySpec: isContinuous ? getOdysseyLevelSpec(1) : null,
+    warpTicks: 0,
+    liveDraft: null,
+    overdriveTicks: 0,
+    forcedChronoTicks: 0,
+    viewerCallouts: [],
+    eventCooldowns: {},
     tick: 0,
     simTime: 0,
     timeScale: 1.0,
@@ -2386,9 +2591,13 @@ export function createSimulation({ seed = 1337, difficulty = 'standard', mode = 
     _riftZonesBuf: [],
   };
 
-  // Spawn Wave 1 immediately so frame 0 renders a live sector cleanly
+  // Spawn initial wave or Odyssey Level 1 Stage 1 immediately so frame 0 renders live!
   const initEvents = [];
-  spawnWaveEntities(sim, 1, initEvents);
+  if (isContinuous) {
+    spawnOdysseyStage(sim, 1, 1, initEvents);
+  } else {
+    spawnWaveEntities(sim, 1, initEvents);
+  }
   syncSimMeta(sim);
   sim.stateHash = computeStateHash(sim);
   return sim;
@@ -2421,9 +2630,31 @@ export function stepSimulation(sim, input, eventsOut = []) {
   p.aimByte = aimByte;
   p.aimAngle = aimAngle;
 
-  // Tick down active non-blocking transmission banner timer
+  // Tick down active non-blocking transmission banner & Odyssey continuous timers
   if (sim.lastTransmission && sim.lastTransmission.ttlTicks > 0) {
     sim.lastTransmission.ttlTicks -= 1;
+  }
+  if (sim.warpTicks > 0) sim.warpTicks -= 1;
+  if (sim.overdriveTicks > 0) sim.overdriveTicks -= 1;
+  if (sim.forcedChronoTicks > 0) sim.forcedChronoTicks -= 1;
+  if (sim.eventCooldowns) {
+    for (const k in sim.eventCooldowns) {
+      if (sim.eventCooldowns[k] > 0) sim.eventCooldowns[k] -= 1;
+    }
+  }
+  if (Array.isArray(sim.viewerCallouts) && sim.viewerCallouts.length > 0) {
+    let wIdx = 0;
+    for (let i = 0; i < sim.viewerCallouts.length; i++) {
+      const vc = sim.viewerCallouts[i];
+      vc.ttlTicks -= 1;
+      if (vc.ttlTicks > 0) {
+        sim.viewerCallouts[wIdx++] = vc;
+      }
+    }
+    sim.viewerCallouts.length = wIdx;
+  }
+  if (sim.liveDraft && sim.liveDraft.ticksLeft > 0) {
+    sim.liveDraft.ticksLeft -= 1;
   }
 
   const isHitStopped = sim.hitStopTicks > 0;
@@ -2433,10 +2664,12 @@ export function stepSimulation(sim, input, eventsOut = []) {
 
   sim.shakeIntensity = sim.shakeIntensity > 0.15 ? sim.shakeIntensity * 0.86 : 0;
 
-  // 1. Chrono-Shift time dilation
+  // 1. Chrono-Shift time dilation (also supports non-draining viewer !chrono burst)
   const chronoHeld = (buttons & INPUT_BITS.CHRONO) !== 0;
   const wasChrono = p.chronoActive;
-  if (chronoHeld) {
+  if (sim.forcedChronoTicks > 0) {
+    p.chronoActive = true;
+  } else if (chronoHeld) {
     if (!p.chronoActive && p.chrono >= 5) {
       p.chronoActive = true;
     }
@@ -2661,7 +2894,34 @@ export function stepSimulation(sim, input, eventsOut = []) {
       }
 
       if (sim._waveCleared && sim.waveClearDelay <= 0) {
-        if (sim.mode !== 'legacy' && sim.wave % 3 === 2) {
+        if (sim.continuousFlow) {
+          // ZERO-PAUSE ODYSSEY FLOW: seamlessly advance stage/level & open non-blocking live relic dock!
+          const curLvl = Math.max(1, sim.odysseyLevel || 1);
+          const curStg = Math.max(1, sim.odysseyStage || 1);
+          const nextStg = curStg >= ODYSSEY_STAGES_PER_LEVEL ? 1 : curStg + 1;
+          const nextLvl = curStg >= ODYSSEY_STAGES_PER_LEVEL ? curLvl + 1 : curLvl;
+
+          // Offer a non-blocking floating 3-Relic live evolution on Stage 3 & every new Level!
+          if (!sim.liveDraft && (nextStg === 1 || nextStg === 3)) {
+            const choices = rollUpgradeChoices(sim.prng, p.upgrades, 3, buildRollOptions(sim));
+            if (choices.length > 0) {
+              sim.liveDraft = {
+                choices,
+                ticksLeft: 540, // 9 seconds live mid-flight window
+                maxTicks: 540,
+                level: nextLvl,
+                stage: nextStg,
+              };
+              eventsOut.push({
+                type: 'live_relic_offer',
+                x: p.x,
+                y: p.y,
+                value: nextLvl,
+              });
+            }
+          }
+          spawnOdysseyStage(sim, nextLvl, nextStg, eventsOut);
+        } else if (sim.mode !== 'legacy' && sim.wave % 3 === 2) {
           p.chronoActive = false;
           sim.timeScale = 1.0;
           const anomaly = rollAnomalyEvent(sim.prng, sim.wave, sim.seenAnomalyIds);
@@ -2901,6 +3161,183 @@ export function chooseUpgrade(sim, choiceIndex, eventsOut = []) {
   syncSimMeta(sim);
   sim.stateHash = computeStateHash(sim);
   return true;
+}
+
+/**
+ * Resolves the active non-blocking live Relic Draft mid-flight (ZERO gameplay interruption!).
+ */
+export function resolveLiveDraft(sim, choiceIndex, eventsOut = []) {
+  if (!sim || !sim.liveDraft || !Array.isArray(sim.liveDraft.choices)) return false;
+  const idx = Math.max(0, Math.min(sim.liveDraft.choices.length - 1, choiceIndex | 0));
+  const chosen = sim.liveDraft.choices[idx];
+  if (!chosen) return false;
+
+  applyUpgrade(sim.player, chosen.id);
+  sim.upgradeHistory.push({ tick: sim.tick, index: idx, id: chosen.id });
+  sim.liveDraft = null;
+  sim.shakeIntensity = Math.max(sim.shakeIntensity, 4);
+
+  eventsOut.push({
+    type: 'upgrade_pick',
+    x: sim.player.x,
+    y: sim.player.y,
+    value: idx,
+    id: chosen.id,
+    name: chosen.name,
+    tier: chosen.tier || 1,
+    color: chosen.accent || '#38f9ff',
+  });
+
+  if (chosen.tier === 2 || (typeof chosen.id === 'string' && chosen.id.startsWith('syn_'))) {
+    eventsOut.push({
+      type: 'synergy_unlock',
+      x: sim.player.x,
+      y: sim.player.y,
+      id: chosen.id,
+      name: chosen.name,
+      color: chosen.accent || '#ffd166',
+      intensity: 2.0,
+    });
+  }
+
+  syncSimMeta(sim);
+  return true;
+}
+
+/**
+ * Rerolls the active non-blocking live Relic Draft mid-flight without pausing.
+ */
+export function rerollLiveDraft(sim, eventsOut = []) {
+  if (!sim || !sim.liveDraft || !sim.player) return false;
+  if ((sim.player.rerolls || 0) <= 0) return false;
+  sim.player.rerolls -= 1;
+  const prevIds = sim.liveDraft.choices.map((u) => u.id);
+  sim.liveDraft.choices = rollUpgradeChoices(
+    sim.prng,
+    sim.player.upgrades,
+    3,
+    buildRollOptions(sim, { excludeIds: prevIds })
+  );
+  sim.liveDraft.ticksLeft = Math.max(sim.liveDraft.ticksLeft, 360);
+  eventsOut.push({
+    type: 'upgrade_reroll',
+    x: sim.player.x,
+    y: sim.player.y,
+    value: sim.player.rerolls,
+  });
+  syncSimMeta(sim);
+  return true;
+}
+
+/**
+ * Triggers a real-time non-interruptive viewer world event directly inside the active battlefield!
+ * Supported eventIds: overdrive | emp | chrono | meteor | surge | aegis
+ */
+export function triggerViewerWorldEvent(sim, eventId, viewerName = 'VIEWER', eventsOut = []) {
+  if (!sim || sim.status !== 'playing' || !sim.player || sim.player.dead) {
+    return { ok: false, reason: 'not_playing' };
+  }
+  const key = String(eventId || '').toLowerCase();
+  const def = CHAT_WORLD_EVENTS[key];
+  if (!def) return { ok: false, reason: 'unknown_event' };
+
+  if (!sim.eventCooldowns) sim.eventCooldowns = {};
+  const cdLeft = sim.eventCooldowns[key] || 0;
+  if (cdLeft > 0) {
+    return { ok: false, reason: 'cooldown', cooldownSec: Math.ceil(cdLeft / 60) };
+  }
+
+  sim.eventCooldowns[key] = Math.round(def.cooldownSec * 60);
+  const p = sim.player;
+  const cleanUser = String(viewerName || 'VIEWER').slice(0, 22);
+
+  if (!Array.isArray(sim.viewerCallouts)) sim.viewerCallouts = [];
+  sim.viewerCallouts.unshift({
+    id: sim.nextEntityId++,
+    eventId: key,
+    user: cleanUser,
+    label: def.label,
+    color: def.color,
+    x: p.x,
+    y: p.y,
+    ttlTicks: 240,
+    maxTtlTicks: 240,
+  });
+  if (sim.viewerCallouts.length > 4) sim.viewerCallouts.length = 4;
+
+  if (key === 'overdrive') {
+    sim.overdriveTicks = Math.max(sim.overdriveTicks || 0, Math.round(def.durationSec * 60));
+    sim.shakeIntensity = Math.max(sim.shakeIntensity, 5);
+  } else if (key === 'emp') {
+    const empR = 440;
+    const empRSq = empR * empR;
+    let cleared = 0;
+    for (let i = 0; i < sim.bullets.length; i++) {
+      const b = sim.bullets[i];
+      if (!b || b.dead || b.owner !== 'enemy') continue;
+      const dx = b.x - p.x;
+      const dy = b.y - p.y;
+      if (dx * dx + dy * dy <= empRSq) {
+        b.dead = true;
+        cleared += 1;
+      }
+    }
+    sim.score += Math.round((400 + cleared * 55) * getTotalScoreMul(sim));
+    p.chrono = Math.min(p.chronoMax || CHRONO_MAX, (p.chrono || 0) + Math.min(40, cleared * 2));
+    p.novaPulseTicks = 26;
+    sim.shakeIntensity = Math.max(sim.shakeIntensity, 8);
+  } else if (key === 'chrono') {
+    p.chrono = p.chronoMax || CHRONO_MAX;
+    sim.forcedChronoTicks = Math.max(sim.forcedChronoTicks || 0, Math.round(def.durationSec * 60));
+    sim.shakeIntensity = Math.max(sim.shakeIntensity, 4);
+  } else if (key === 'meteor') {
+    for (let m = 0; m < 5; m++) {
+      const sx = clamp(120 + m * 240 + sim.prng.range(-60, 60), 60, ARENA_W - 60);
+      const sy = -24 - m * 42;
+      const ang = Math.PI * 0.42 + sim.prng.range(-0.22, 0.22);
+      const spd = 430 + m * 24;
+      const hz = createHazard(sim.nextEntityId++, 'meteor', sx, sy, ang, 22, 0, 12 + m * 8, 220, {
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        color: '#ff8a3d',
+        ownerLabel: cleanUser,
+      });
+      pushHazardCapped(sim, hz);
+    }
+    sim.shakeIntensity = Math.max(sim.shakeIntensity, 6);
+  } else if (key === 'surge') {
+    const kinds = ['lancer', 'prism', 'sniper'];
+    for (let s = 0; s < 3; s++) {
+      const e = spawnEnemyAtSafeEdge(sim, kinds[s % kinds.length], Math.max(2, sim.wave + 1), eventsOut, 'OVERCHARGED');
+      if (e) {
+        e.scoreValue = Math.round(e.scoreValue * 3);
+        e.affixColor = '#fb7185';
+      }
+    }
+    sim.shakeIntensity = Math.max(sim.shakeIntensity, 7);
+  } else if (key === 'aegis') {
+    const px = clamp(ARENA_W * 0.5 + sim.prng.range(-300, 300), 160, ARENA_W - 160);
+    const py = clamp(ARENA_H * 0.5 + sim.prng.range(-180, 180), 140, ARENA_H - 140);
+    const pod = createHazard(sim.nextEntityId++, 'aegis_pod', px, py, 0, 22, 0, 0, 720, {
+      color: '#34d399',
+      ownerLabel: cleanUser,
+    });
+    pushHazardCapped(sim, pod);
+  }
+
+  eventsOut.push({
+    type: 'viewer_world_event',
+    eventId: key,
+    user: cleanUser,
+    label: def.label,
+    x: p.x,
+    y: p.y,
+    color: def.color,
+    intensity: 1.6,
+  });
+
+  syncSimMeta(sim);
+  return { ok: true, eventId: key, label: def.label };
 }
 
 export function getSimulationSummary(sim) {

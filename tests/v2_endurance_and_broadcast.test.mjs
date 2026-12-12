@@ -1930,3 +1930,109 @@ describe('V2 Broadcast Studio Unit Tests (YouTube Chat, Twitch IRC, Vote Aggrega
     assert.equal(isEbmlHeader(null), false);
   });
 });
+
+describe('V3 Unbroken Odyssey: 8 Distinct Realms, Infinite Narrative, Zero-Pause Flow & Live World Events', () => {
+  it('generates 8 distinct cosmic realms + infinite Horizon II/III/IV+ levels with unique science dispatches & crescendo difficulty', async () => {
+    const {
+      ODYSSEY_REALMS,
+      DEEP_SCIENCE_CHAPTERS,
+      getOdysseyLevelSpec,
+      getOdysseyStageDispatch,
+    } = await import(new URL('../src/engine/odyssey.js', import.meta.url).href);
+
+    assert.equal(ODYSSEY_REALMS.length, 8);
+    assert.ok(DEEP_SCIENCE_CHAPTERS.length >= 24);
+
+    const realmIds = new Set(ODYSSEY_REALMS.map((r) => r.id));
+    const landmarks = new Set(ODYSSEY_REALMS.map((r) => r.landmark));
+    assert.equal(realmIds.size, 8, 'all 8 cosmic realms must have unique IDs');
+    assert.equal(landmarks.size, 8, 'all 8 cosmic realms must have unique animated celestial landmarks');
+
+    let prevScale = 0;
+    const seenScience = new Set();
+    for (let lvl = 1; lvl <= 32; lvl += 1) {
+      const spec = getOdysseyLevelSpec(lvl);
+      assert.equal(spec.level, lvl);
+      assert.ok(spec.difficultyScale > prevScale, `level ${lvl} difficulty must crescendo monotonically`);
+      prevScale = spec.difficultyScale;
+      if (lvl >= 9) {
+        assert.equal(spec.dualHazards, true, `Horizon II+ level ${lvl} must activate dual cosmic hazards`);
+      }
+      seenScience.add(spec.scienceTitle);
+      for (let stg = 1; stg <= 4; stg += 1) {
+        const tx = getOdysseyStageDispatch(lvl, stg);
+        assert.ok(tx && tx.text && tx.text.length > 24, `level ${lvl} stage ${stg} must emit rich narrative prose`);
+      }
+    }
+    assert.equal(seenScience.size, 32, 'Levels 1..32 must each teach a unique real astrophysics phenomenon');
+  });
+
+  it('runs zero-pause Odyssey flow across multi-stage combat, live non-blocking relic evolution, and all 6 real-time viewer world events', async () => {
+    const {
+      createSimulation: createSim,
+      stepSimulation: stepSim,
+      resolveLiveDraft,
+      rerollLiveDraft,
+      triggerViewerWorldEvent,
+    } = await import(new URL('../src/engine/simulation.js', import.meta.url).href);
+    const { parseChatCommand } = await import(new URL('../broadcast/youtube_chat.mjs', import.meta.url).href);
+
+    // Verify all 6 non-interruptive viewer world commands parse cleanly
+    for (const [raw, expectedId] of [
+      ['!overdrive', 'overdrive'],
+      ['!emp', 'emp'],
+      ['!chrono', 'chrono'],
+      ['!meteor', 'meteor'],
+      ['!surge', 'surge'],
+      ['!chaos', 'surge'],
+      ['!aegis', 'aegis'],
+      ['!heal', 'aegis'],
+    ]) {
+      const parsed = parseChatCommand(raw);
+      assert.equal(parsed?.kind, 'event', `${raw} must parse as live world event`);
+      assert.equal(parsed?.eventId, expectedId);
+    }
+
+    const sim = createSim({ seed: 20261212, difficulty: 'standard', mode: 'odyssey', continuousFlow: true });
+    assert.equal(sim.continuousFlow, true);
+    assert.equal(sim.odysseyLevel, 1);
+    assert.equal(sim.odysseyStage, 1);
+
+    const pilot = createAIPilot({ posture: 'AGGRESSIVE', personality: 'TRYHARD' });
+    const events = [];
+
+    // Trigger all 6 real-time viewer world events mid-flight without pausing!
+    for (const evId of ['overdrive', 'emp', 'chrono', 'meteor', 'surge', 'aegis']) {
+      const res = triggerViewerWorldEvent(sim, evId, 'TestViewer', events);
+      assert.equal(res.ok, true, `viewer event ${evId} must trigger cleanly`);
+      // Verify cooldown prevents immediate spam
+      const spam = triggerViewerWorldEvent(sim, evId, 'Spammer', events);
+      assert.equal(spam.ok, false);
+      assert.equal(spam.reason, 'cooldown');
+    }
+    assert.ok(sim.overdriveTicks > 0, '!overdrive must activate overdriveTicks');
+    assert.ok(sim.forcedChronoTicks > 0, '!chrono must activate forcedChronoTicks');
+    assert.ok(sim.hazards.some((h) => h.kind === 'meteor'), '!meteor must spawn physical comets');
+    assert.ok(sim.hazards.some((h) => h.kind === 'aegis_pod'), '!aegis must drop physical repair pod');
+
+    // Clear stage 1 -> 2 -> 3 -> 4 -> Level 2 Stage 1 while verifying status NEVER freezes!
+    for (let step = 0; step < 5; step += 1) {
+      sim.enemies.length = 0;
+      sim.wavePendingSpawns.length = 0;
+      sim.boss = null;
+      for (let t = 0; t < 45; t += 1) {
+        const aiFrame = computeAIInput(sim, pilot);
+        assert.ok(Number.isFinite(aiFrame.aimAngle), 'AI aim must never be NaN across new hazards');
+        stepSim(sim, aiFrame, events);
+        assert.equal(sim.status, 'playing', 'Odyssey flow MUST NEVER freeze into upgrade_draft or anomaly_event');
+      }
+      if (sim.liveDraft) {
+        assert.equal(rerollLiveDraft(sim, events), true, 'live mid-flight reroll must succeed without pausing');
+        assert.equal(resolveLiveDraft(sim, 0, events), true, 'live mid-flight relic resolution must succeed');
+        assert.equal(sim.status, 'playing');
+      }
+    }
+    assert.ok(sim.odysseyLevel >= 2, `expected seamless progression into Level 2+, got Level ${sim.odysseyLevel}`);
+    assert.equal(sim.biome?.id, 'helios_photosphere', 'Level 2 must seamlessly enter Helios Photosphere');
+  });
+});

@@ -5,7 +5,7 @@
  * - Post-precache skipWaiting + clients.claim so returning tabs receive v2.1 immediately on reload
  */
 
-const CACHE_NAME = 'aether-rift-v8';
+const CACHE_NAME = 'aether-rift-v9';
 
 const CORE_ASSETS = [
   './',
@@ -20,6 +20,7 @@ const CORE_ASSETS = [
   './src/engine/physics.js',
   './src/engine/entities.js',
   './src/engine/biomes.js',
+  './src/engine/odyssey.js',
   './src/engine/narrative.js',
   './src/engine/upgrades.js',
   './src/engine/waves.js',

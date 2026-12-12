@@ -1,6 +1,14 @@
 import { ARENA_W, ARENA_H } from './constants.js';
 import { getBiomeForWave, rollSectorMutator } from './biomes.js';
 import {
+  ODYSSEY_STAGES_PER_LEVEL,
+  STAGE_NAMES,
+  getOdysseyLevelSpec,
+  getOdysseyStageDispatch,
+  computeOdysseyEffectiveWave,
+  buildOdysseyStageSpawns,
+} from './odyssey.js';
+import {
   ELITE_AFFIX_IDS,
   createEnemy,
   createGravityWell,
@@ -429,4 +437,217 @@ export function spawnWaveEntities(sim, waveNum, eventsOut = []) {
   }
 
   return config;
+}
+
+/**
+ * Spawns a continuous 4-stage Odyssey Level without ever pausing or interrupting gameplay.
+ * Levels 1..8 visit all 8 drastically different Cosmic Realms; Level 9+ enters infinite
+ * Deep Horizon mutations with dual cosmic mechanics and non-repeating astrophysics chapters.
+ */
+export function spawnOdysseyStage(sim, levelNum, stageNum = 1, eventsOut = []) {
+  const lvl = Math.max(1, levelNum | 0);
+  const stage = Math.max(1, Math.min(ODYSSEY_STAGES_PER_LEVEL, stageNum | 0));
+  const spec = getOdysseyLevelSpec(lvl);
+  const effWave = computeOdysseyEffectiveWave(lvl, stage);
+  const isNewLevel = sim.odysseyLevel !== lvl;
+  const prevHorizon = sim.loopCount || 1;
+
+  sim.odysseyLevel = lvl;
+  sim.odysseyStage = stage;
+  sim.odysseySpec = spec;
+  sim.wave = effWave;
+  sim.waveTitle = `${spec.name} · ${STAGE_NAMES[stage - 1]}`;
+  sim.biome = {
+    index: spec.realmIndex,
+    id: spec.id,
+    legacyBiomeId: spec.legacyBiomeId,
+    name: spec.name,
+    subtitle: spec.subtitle,
+    hazard: spec.primaryHazard,
+    secondaryHazard: spec.secondaryHazard,
+    dualHazards: spec.dualHazards,
+    landmark: spec.landmark,
+    bossId: spec.bossId,
+    bossName: spec.bossTitle,
+    bg: spec.bg,
+    gridPrimary: spec.gridPrimary,
+    gridSecondary: spec.gridSecondary,
+    accent: spec.accent,
+    accentSecondary: spec.accentSecondary,
+    hazardColor: spec.hazardColor,
+    starTints: spec.starTints,
+    palette: spec.palette,
+    musicRootHz: spec.musicRootHz,
+  };
+  sim.biomeIndex = spec.realmIndex;
+  sim.loopCount = spec.horizon;
+  sim.sectorInBiome = stage;
+  sim.activeMutator = lvl >= 2 ? rollSectorMutator(sim.prng, effWave, spec.horizon) : null;
+  sim.wavePendingSpawns = [];
+  sim.waveClearDelay = 0;
+  sim._waveCleared = false;
+
+  if (!Array.isArray(sim.hazards)) {
+    sim.hazards = [];
+  } else if (isNewLevel) {
+    // Preserve physical Aegis pods across jumps, clear hostile realm hazards cleanly
+    for (let i = 0; i < sim.hazards.length; i++) {
+      if (sim.hazards[i] && sim.hazards[i].kind !== 'aegis_pod') {
+        sim.hazards[i].dead = true;
+      }
+    }
+  }
+  sim.hazardTimer = Math.max(1.8, spec.hazardCadenceSec * (stage === 1 ? 0.95 : 0.72));
+
+  // Level-start Aegis shield regeneration & smooth hyperspace warp on new level
+  if (isNewLevel && lvl > 1) {
+    sim.warpTicks = 135;
+    if (sim.player && !sim.player.dead) {
+      const shroudStacks = getUpgradeStacks(sim.player, 'aegis_shroud');
+      if (hasSynergy(sim.player, 'syn_immortal_chassis')) {
+        sim.player.aegisShield = Math.min(4 + shroudStacks, (sim.player.aegisShield || 0) + 1);
+      } else if (shroudStacks > 0 && (sim.player.aegisShield || 0) < 1) {
+        sim.player.aegisShield = 1;
+      }
+    }
+    // Dissolve old enemy projectiles gracefully on hyperspace jump
+    for (let i = 0; i < sim.bullets.length; i++) {
+      if (sim.bullets[i] && sim.bullets[i].owner === 'enemy') {
+        sim.bullets[i].dead = true;
+      }
+    }
+    // Refresh gravity wells for the new cosmic realm
+    sim.wells.length = 0;
+    eventsOut.push({
+      type: 'biome_shift',
+      x: ARENA_W * 0.5,
+      y: ARENA_H * 0.5,
+      value: spec.realmIndex,
+      biomeId: spec.id,
+      name: spec.name,
+      level: lvl,
+      loopCount: spec.horizon,
+      color: spec.accent,
+    });
+    if (spec.horizon > prevHorizon) {
+      eventsOut.push({
+        type: 'loop_ascension',
+        x: ARENA_W * 0.5,
+        y: ARENA_H * 0.5,
+        value: spec.horizon,
+        color: '#ffd166',
+      });
+    }
+  }
+
+  eventsOut.push({
+    type: 'wave_start',
+    x: ARENA_W * 0.5,
+    y: ARENA_H * 0.5,
+    value: lvl,
+    stage,
+    id: `${spec.name} · ${STAGE_NAMES[stage - 1]}`,
+    biomeId: spec.id,
+    loopCount: spec.horizon,
+    isOdyssey: true,
+    isBossStage: stage === ODYSSEY_STAGES_PER_LEVEL,
+  });
+
+  // Always emit rich per-level / per-stage narrative & real astrophysics insight
+  const dispatch = getOdysseyStageDispatch(lvl, stage);
+  sim.lastTransmission = {
+    speaker: { id: dispatch.speaker, color: dispatch.accent },
+    title: dispatch.title,
+    text: dispatch.text,
+    accent: dispatch.accent,
+    ttlTicks: dispatch.ttlTicks,
+    tick: sim.tick,
+  };
+  eventsOut.push({
+    type: 'transmission',
+    speaker: { id: dispatch.speaker, color: dispatch.accent },
+    title: dispatch.title,
+    text: dispatch.text,
+    accent: dispatch.accent,
+    ttlTicks: dispatch.ttlTicks,
+  });
+
+  // Ambient gravity wells on stage 1 (and refreshed if scarce)
+  if (stage === 1 || (stage === 3 && sim.wells.length < 2)) {
+    const baseWells = spec.primaryHazard === 'gravity_surge' || spec.secondaryHazard === 'gravity_surge' ? 2 : 1;
+    const totalWells = Math.min(4, baseWells + (spec.horizon >= 2 ? 1 : 0));
+    const invertWells = sim.activeMutator?.id === 'gravity_inversion';
+    for (let i = 0; i < totalWells; i++) {
+      const pt = pickSafeWellPoint(sim.prng, sim.player, sim.wells);
+      let sign = (lvl + stage + i) % 2 === 0 ? -1 : 1;
+      if (invertWells) sign = -sign;
+      const well = createGravityWell(
+        sim.nextEntityId++,
+        pt.x,
+        pt.y,
+        740 + lvl * 42,
+        155,
+        sign,
+        900
+      );
+      pushWellCapped(sim, well);
+      eventsOut.push({
+        type: 'well_spawn',
+        x: well.x,
+        y: well.y,
+        value: well.sign,
+        color: well.color,
+        id: well.id,
+      });
+    }
+  }
+
+  // Build realm-choreographed spawns for this continuous stage
+  const { spawns, eliteQuota } = buildOdysseyStageSpawns(lvl, stage, sim.difficultyConfig);
+  const pactElites = hasPact(sim.player, 'pact_apex_hunter') ? 1 : 0;
+  assignEliteAffixes(sim.prng, spawns, Math.min(spawns.length, eliteQuota + pactElites));
+
+  const warpOffsetTicks = isNewLevel && lvl > 1 ? 45 : 0;
+  for (let i = 0; i < spawns.length; i++) {
+    const entry = spawns[i];
+    const delay = entry.delayTicks + warpOffsetTicks;
+    if (delay <= 0) {
+      spawnEnemyAtSafeEdge(sim, entry.kind, effWave, eventsOut, entry.eliteAffix);
+    } else {
+      sim.wavePendingSpawns.push({
+        kind: entry.kind,
+        spawnAtTick: sim.tick + delay,
+        eliteAffix: entry.eliteAffix || null,
+      });
+    }
+  }
+
+  // Stage 4: Awaken the Realm Sovereign Boss!
+  if (stage === ODYSSEY_STAGES_PER_LEVEL) {
+    // Map boss wave cleanly to match the realm's designated boss archetype
+    const bossIndexMap = { architect: 3, helios: 6, chronos: 9, leviathan: 12, sovereign: 15 };
+    const baseBossWave = bossIndexMap[spec.bossId] || 3;
+    const bossWaveScaled = baseBossWave + Math.max(0, spec.horizon - 1) * 15;
+    const boss = createBoss(sim, bossWaveScaled);
+    boss.name = spec.bossTitle;
+    boss.color = spec.accent;
+    // Scale Sovereign HP smoothly to current Odyssey Level so difficulty crescendos genuinely!
+    const hpBoost = Math.max(1, 0.85 + lvl * 0.14);
+    boss.maxHp = Math.round(boss.maxHp * hpBoost);
+    boss.hp = boss.maxHp;
+    sim.boss = boss;
+    eventsOut.push({
+      type: 'boss_spawn',
+      x: boss.x,
+      y: boss.y,
+      value: lvl,
+      bossId: boss.bossId,
+      name: boss.name,
+      loopCount: spec.horizon,
+      intensity: 2.0,
+      id: boss.id,
+    });
+  }
+
+  return spec;
 }

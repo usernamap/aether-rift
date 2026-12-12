@@ -36,6 +36,7 @@ const REQUIRED_ENGINE_FILES = [
   'physics.js',
   'entities.js',
   'biomes.js',
+  'odyssey.js',
   'narrative.js',
   'upgrades.js',
   'waves.js',
